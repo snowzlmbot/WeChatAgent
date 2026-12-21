@@ -19,7 +19,8 @@ export function windowsPowerShellExecutable(env = process.env) {
 // after the launcher exits. Its pipes must not define the task's lifetime.
 export function runConsoleCommand(spec, onOutput, { cwd, env = process.env, timeoutMs = 180000, drainMs = 150 } = {}) {
   return new Promise(resolve => {
-    const processEnv = /(?:^|[\\/])powershell\.exe$/i.test(spec.exe) ? windowsPowerShellEnvironment(env) : env;
+    const processEnv = /(?:^|[\\/])powershell\.exe$/i.test(spec.exe) ? windowsPowerShellEnvironment(env) : { ...env };
+    if (process.versions.electron && path.resolve(spec.exe) === path.resolve(process.execPath)) processEnv.ELECTRON_RUN_AS_NODE = '1';
     const child = spawn(spec.exe, spec.args, { cwd, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { ...processEnv, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' } });
     let done = false, drainTimer;
     const finish = code => {

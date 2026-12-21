@@ -3,6 +3,85 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {boundedTask} from './deadline.mjs';
 
+const MAX_REMOTE_IMAGE_BYTES = 768 * 1024;
+
+async function boundedImageBytes(response) {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_REMOTE_IMAGE_BYTES) {
+    await response.body?.cancel();
+    throw new Error('INVALID_IMAGE_DATA');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('INVALID_IMAGE_DATA');
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const item = await reader.read();
+      if (item.done) break;
+      size += item.value.byteLength;
+      if (size > MAX_REMOTE_IMAGE_BYTES) {
+        await reader.cancel();
+        throw new Error('INVALID_IMAGE_DATA');
+      }
+      chunks.push(Buffer.from(item.value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!size) throw new Error('INVALID_IMAGE_DATA');
+  return Buffer.concat(chunks, size);
+}
+
+async function agentWechatImageContent(root, io, imageId, conversationKey, signal) {
+  const agent = io.agent_wechat;
+  const base = new URL(agent.base_url);
+  const loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(base.hostname.toLowerCase());
+  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash
+    || (base.protocol === 'http:' && !loopback)) throw new Error('IMAGE_READER_LOOPBACK_REQUIRED');
+  if (typeof agent.account_id !== 'string' || !agent.account_id || !/^[a-f0-9]{64}$/.test(imageId)) throw new Error('INVALID_IMAGE_REFERENCE');
+
+  const mapPath = path.join(root, 'state', 'agent-wechat', 'image-map.json');
+  let mappings;
+  try {
+    const info = fs.lstatSync(mapPath);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 1024 * 1024) throw new Error('invalid_image_map');
+    mappings = JSON.parse(fs.readFileSync(mapPath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('IMAGE_READER_NOT_READY');
+    throw new Error('IMAGE_READER_NOT_READY', { cause: error });
+  }
+  const entry = mappings?.version === 1 && mappings.accountId === agent.account_id ? mappings.entries?.[imageId] : null;
+  if (!entry || typeof entry.messageId !== 'string' || !entry.messageId
+    || !['private', 'group'].includes(entry.kind)
+    || !/^[1-9]\d{0,9}$/.test(String(entry.conversationId))
+    || conversationKey !== 'wechat:' + entry.kind + ':' + entry.conversationId) throw new Error('IMAGE_CONVERSATION_MISMATCH');
+
+  const tokenPath = path.join(root, 'state', 'agent-wechat', 'api-token.txt');
+  const tokenInfo = fs.lstatSync(tokenPath);
+  if (!tokenInfo.isFile() || tokenInfo.isSymbolicLink() || tokenInfo.size > 4096) throw new Error('IMAGE_READER_NOT_READY');
+  const token = fs.readFileSync(tokenPath, 'utf8').trim();
+  if (!token || /[\0\r\n]/.test(token)) throw new Error('IMAGE_READER_NOT_READY');
+  const route = '/v1/accounts/' + encodeURIComponent(agent.account_id) + '/messages/' + encodeURIComponent(entry.messageId) + '/image?quality=thumbnail';
+  const response = await fetch(base.origin + route, {
+    headers: { authorization: 'Bearer ' + token, accept: 'image/png,image/jpeg,image/webp' },
+    redirect: 'error',
+    signal,
+  });
+  if (!response.ok) throw new Error('IMAGE_READER_NOT_READY');
+  const mime = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) throw new Error('INVALID_IMAGE_DATA');
+  const data = await boundedImageBytes(response);
+  return {
+    imageId,
+    conversationKey,
+    b64: data.toString('base64'),
+    mime,
+    sha256: crypto.createHash('sha256').update(data).digest('hex'),
+    sourceQuality: 'thumbnail',
+  };
+}
+
 export async function imageBlocks(ctx,root,conversationKey,images,provider,model,{onUnavailable,timeoutMs=25000,signal:parentSignal}={}) {
   if (!Array.isArray(images) || images.length>4) throw new Error('IMAGE_BATCH_LIMIT');
   if (!images.length) return [];
@@ -29,14 +108,19 @@ export async function imageBlocks(ctx,root,conversationKey,images,provider,model
   async function prepare(image,index) {
     try {
     return await boundedTask(async taskSignal=>{
-    const response=await fetch(base.origin+'/api/v1/images/'+image.id,{headers:{Authorization:'Bearer '+io.reader_token},redirect:'error',signal:taskSignal});
-    if (!response.ok) {
-      const failure = await response.json().catch(() => ({}));
-      const error = new Error('IMAGE_READER_NOT_READY');
-      if (typeof failure.error === 'string' && /^IMAGE_[A-Z_]{3,80}$/.test(failure.error)) error.imageError = failure.error;
-      throw error;
+    let content;
+    if (io.agent_wechat?.enabled === true) {
+      content = await agentWechatImageContent(root, io, image.id, conversationKey, taskSignal);
+    } else {
+      const response=await fetch(base.origin+'/api/v1/images/'+image.id,{headers:{Authorization:'Bearer '+io.reader_token},redirect:'error',signal:taskSignal});
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        const error = new Error('IMAGE_READER_NOT_READY');
+        if (typeof failure.error === 'string' && /^IMAGE_[A-Z_]{3,80}$/.test(failure.error)) error.imageError = failure.error;
+        throw error;
+      }
+      content=await response.json();
     }
-    const content=await response.json();
     if (content.imageId!==image.id || content.conversationKey!==conversationKey) throw new Error('IMAGE_CONVERSATION_MISMATCH');
     if (typeof content.b64!=='string' || content.b64.length>1100000 || !['image/png','image/jpeg','image/webp'].includes(content.mime)) throw new Error('INVALID_IMAGE_DATA');
     const data=Buffer.from(content.b64,'base64');

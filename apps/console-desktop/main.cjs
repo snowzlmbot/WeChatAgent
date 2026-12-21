@@ -13,12 +13,12 @@ app.setAppUserModelId('local.wechatagent.desktop');
 const installedDistribution = app.isPackaged && fs.existsSync(path.join(process.resourcesPath, 'project', 'deployment.json'));
 const legacyHome=path.join(app.getPath('appData'),'WeChatAgent');
 let storage=null,storageFailure=null;
-try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME});}catch(error){storageFailure=error;}
+try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME||(process.platform==='win32'?undefined:path.join(app.getPath('userData'),'data'))});}catch(error){storageFailure=error;}
 const deploymentHome = storage?.dataHome || process.env.WECHATAGENT_TEST_DATA_HOME || legacyHome;
 let deployment = null;
 const root = installedDistribution ? path.join(deploymentHome, 'workspace') : projectDirectory(process.resourcesPath, __dirname, app.isPackaged);
 let dataDirectory = installedDistribution ? path.join(deploymentHome,'desktop') : path.join(root, 'state', 'desktop');
-try{if(storageFailure)throw storageFailure;fs.mkdirSync(dataDirectory,{recursive:true});}catch(error){storageFailure=Error('无法使用所选数据位置，请确认磁盘已连接且目录可写。\n'+error.message);dataDirectory=path.join(require('node:os').tmpdir(),'WeChatAgent-startup-'+process.pid);fs.mkdirSync(dataDirectory,{recursive:true});}
+try{if(storageFailure)throw storageFailure;fs.mkdirSync(dataDirectory,{recursive:true});fs.mkdirSync(path.join(dataDirectory,'session'),{recursive:true});}catch(error){storageFailure=Error('无法使用所选数据位置，请确认磁盘已连接且目录可写。\n'+error.message);dataDirectory=path.join(require('node:os').tmpdir(),'WeChatAgent-startup-'+process.pid);fs.mkdirSync(path.join(dataDirectory,'session'),{recursive:true});}
 app.setPath('userData', dataDirectory);
 app.setPath('sessionData', path.join(dataDirectory, 'session'));
 const preferenceFile = path.join(dataDirectory, 'window.json');
@@ -95,7 +95,10 @@ else {
       await rebindExternalDsh(migrated.report,root,deploymentHome);
       try{preferences=fs.existsSync(preferenceFile)?JSON.parse(fs.readFileSync(preferenceFile,'utf8')):{};}catch{preferences={};}
     }
-    const runtimeNode = deployment?.node ?? (app.isPackaged ? path.join(process.resourcesPath, '..', 'runtime', 'node.exe') : process.env.WECHATAGENT_NODE_EXECUTABLE);
+    const runtimeName = process.platform === 'win32' ? 'node.exe' : 'node';
+    const bundledAgentCli = path.join(process.resourcesPath, 'agent-wechat-cli');
+    if (fs.existsSync(path.join(bundledAgentCli, 'scripts/native-runtime.mjs'))) process.env.WECHATAGENT_AGENT_WECHAT_CLI_ROOT = bundledAgentCli;
+    const runtimeNode = deployment?.node ?? (app.isPackaged && process.platform === 'win32' ? path.join(process.resourcesPath, '..', 'runtime', runtimeName) : (process.env.WECHATAGENT_NODE_EXECUTABLE || process.execPath));
     if (!runtimeNode || !fs.existsSync(runtimeNode)) throw new Error('找不到桌面应用的 Node.js 运行环境，请重新构建应用。');
     process.env.PATH = path.dirname(runtimeNode) + path.delimiter + (process.env.PATH ?? '');
     delete process.env.ELECTRON_RUN_AS_NODE;
@@ -119,8 +122,9 @@ else {
     const iconImage = nativeImage.createFromPath(iconPath);
     const savedBounds = preferences.bounds;
     const area = savedBounds && Number.isFinite(savedBounds.x) && Number.isFinite(savedBounds.y) ? screen.getDisplayNearestPoint({ x: savedBounds.x, y: savedBounds.y }).workArea : screen.getPrimaryDisplay().workArea;
+    const overlayTitleBar = process.platform !== 'darwin';
     window = new BrowserWindow({ ...windowPlacement(savedBounds, area), minWidth: Math.min(900, area.width), minHeight: Math.min(620, area.height), title: 'WeChatAgent', icon: iconPath, show: false,
-      titleBarStyle: 'hidden', titleBarOverlay: titleBarOverlay(theme),
+      titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden', ...(overlayTitleBar ? { titleBarOverlay: titleBarOverlay(theme) } : {}),
       backgroundColor: theme === 'dark' ? '#121815' : '#ecf2ee',
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, devTools: false, spellcheck: false },
     });
@@ -145,7 +149,7 @@ else {
     ipcMain.handle('desktop:theme', (event, value) => {
       if (!trusted(event) || !['light', 'dark'].includes(value)) return;
       preferences.theme = value; savePreferences();
-      window.setTitleBarOverlay(titleBarOverlay(value));
+      if (process.platform !== 'darwin') window.setTitleBarOverlay(titleBarOverlay(value));
     });
     ipcMain.handle('desktop:preset', (event, value) => {
       if (!trusted(event)) return;

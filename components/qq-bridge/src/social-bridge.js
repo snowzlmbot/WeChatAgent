@@ -6,11 +6,14 @@ import {AssistantFeedback} from '../../../packages/dsh-social-bridge-plugin/assi
 import {createAssistantNoticeDelivery} from './core/assistant-notice-delivery.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
 import { WechatOneBotAdapter } from './adapters/wechat/wechat-onebot-adapter.js';
+import { AgentWechatHttpAdapter } from './adapters/wechat/agent-wechat-http-adapter.js';
 import { MessageBuffer } from './core/message-buffer.js';
 import {DshConnectionGuard} from './core/dsh-connection.js';
 import { SocialEngine,assistantChatRequest } from './core/social-engine.js';
 import { DshPluginClient } from './dsh/plugin-client.js';
+import { OpenClawAgentClient } from './openclaw/openclaw-agent-client.js';
 import { buildConversationKey } from './core/conversation-key.js';
 import { selectRoleText } from './role-card.js';
 import { socialPersona } from './core/social-persona.js';
@@ -23,7 +26,7 @@ import {scopeHistory} from '../../../packages/dsh-social-bridge-plugin/work-mode
 import {activeReaderAccount} from '../../../scripts/reader-account-state.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const configPath = path.resolve(process.argv[2] ?? path.join(root, 'config.social.json'));
+const configPath = path.resolve(process.argv.find(value=>typeof value==='string'&&value.endsWith('bridge-config.json')) ?? process.argv[2] ?? path.join(root, 'config.social.json'));
 const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const wechat = config.platforms?.wechat ?? config.wechat ?? {};
 if (wechat.enabled !== true) throw new Error('wechat.enabled must be true in config.social.json');
@@ -45,7 +48,13 @@ const historyArchive={backfill:(...args)=>historyStore.backfill(...args),append:
 }};
 const buffer = new MessageBuffer(path.resolve(root, config.message_buffer?.path ?? 'state/social-messages.json'),
   { maxPerChat: config.message_buffer?.max_messages_per_chat ?? 300,archive:historyArchive });
-const plugin = new DshPluginClient({...config.dsh_plugin,feedback:new AssistantFeedback({root:path.resolve(config.project_root??(config.search_policy_file?path.dirname(path.dirname(config.search_policy_file)):path.resolve(root,'../..')))})}, log);
+const agentProvider = config.agent?.provider ?? 'dsh';
+const plugin = agentProvider === 'openclaw'
+  ? new OpenClawAgentClient({
+      ...config.agent.openclaw,
+      token: fs.readFileSync(config.agent.openclaw.tokenFile, 'utf8').trim(),
+    }, log)
+  : new DshPluginClient({...config.dsh_plugin,feedback:new AssistantFeedback({root:path.resolve(config.project_root??(config.search_policy_file?path.dirname(path.dirname(config.search_policy_file)):path.resolve(root,'../..')))})}, log);
 import {assistantSenderAllowed,assistantGroupChatAllowed,verifiedAssistantSender} from '../../../packages/dsh-social-bridge-plugin/assistant-policy.mjs';
 import {conversationMode,conversationWorkMode} from '../../../packages/dsh-social-bridge-plugin/conversation-policy.mjs';
 const workModeFor=key=>conversationWorkMode(config.search_policy_file?JSON.parse(fs.readFileSync(config.search_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat,key);
@@ -56,8 +65,14 @@ const searchStateFor=async message=>{
   if(!searchPolicyFor(key).enabled)return null;
   return await plugin.modelSearchReady()?{status:'model'}:{status:'unavailable',message:'联网搜索已开启，但 DSH 网页搜索拓展未就绪，请在本机完整退出 DSH 后重新启动。'};
 };
-const adapter = new WechatOneBotAdapter({ server: { host: '127.0.0.1', ...(wechat.onebot?.server ?? {}),
-  token: process.env.SOCIAL_ONEBOT_TOKEN ?? '' } }, log);
+const adapter = wechat.adapter === 'agent-wechat'
+  ? new AgentWechatHttpAdapter({
+      ...wechat.agentWechat,
+      token: process.env.AGENT_WECHAT_API_TOKEN ?? fs.readFileSync(wechat.agentWechat.tokenFile, 'utf8').trim(),
+    }, log)
+  : new WechatOneBotAdapter({ server: { host: '127.0.0.1', ...(wechat.onebot?.server ?? {}),
+      token: process.env.SOCIAL_ONEBOT_TOKEN ?? '' } }, log);
+let statusServer = null;
 const personaFor = (key) => socialPersona(config, key, (roleName) => {
   if (!/^[^\\/\0.][^\\/\0]{0,60}$/.test(roleName) || roleName.includes('..')) throw new Error('invalid role name');
   return selectRoleText(fs.readFileSync(path.join(root, 'roles', `${roleName}.md`), 'utf8'), 'v2');
@@ -75,18 +90,18 @@ const engine = new SocialEngine({ buffer,connection, roleFor: key => personaFor(
   modelSearchReady:()=>plugin.modelSearchReady(),
   searchFor:searchStateFor,
   searchPolicyFor:message=>searchPolicyFor(buildConversationKey(message.platform,message.kind,message.conversation_id)),
-  stickerChoicesFor: message=>adapter.stickerChoices({kind:message.kind,target:message.conversation_id,query:message.text}),
+  stickerChoicesFor: message=>adapter.stickerChoices?.({kind:message.kind,target:message.conversation_id,query:message.text})??[],
   notebookEnabledFor:key=>capabilityCandidates(historyRoot,'diary.question@1',key).length>0,
   maxTextPartsFor:()=>replyMessageLimit(JSON.parse(fs.readFileSync(path.join(historyRoot,'config/wechatagent.json'),'utf8').replace(/^\uFEFF/,'' )).wechat),
   stickerPolicyFor: message=>stickerPolicy(config.sticker_policy_file?JSON.parse(fs.readFileSync(config.sticker_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat,buildConversationKey(message.platform,message.kind,message.conversation_id)),
-  stickerLabelsFor: (message,ids)=>adapter.stickerLabels({kind:message.kind,target:message.conversation_id,ids}),
-  saveStickerLabels: (message,labels)=>adapter.saveStickerLabels({kind:message.kind,target:message.conversation_id,labels}),
-  sendSticker: (message,id,options)=>adapter.sendSticker({kind:message.kind,target:message.conversation_id,id,...options}),
-  sendVoice: (message, text, options) => adapter.sendVoiceText({ kind: message.kind, target: message.conversation_id, text, deliveryId: options?.deliveryId }),
-  voiceReplyFor: message => adapter.voiceCapability({ kind: message.kind, target: message.conversation_id }).then(result => result.voice === true),
-  sendQuote: (message,text,options)=>adapter.sendReply({kind:message.kind,target:message.conversation_id,text,...options}),
-  quoteReplyFor: message=>adapter.quoteCapability({kind:message.kind,target:message.conversation_id}).then(result=>result.quote===true),
-  releaseSend: (message, batchId) => adapter.releaseTextBatch({ batchId }),
+  stickerLabelsFor: (message,ids)=>adapter.stickerLabels?.({kind:message.kind,target:message.conversation_id,ids})??[],
+  saveStickerLabels: (message,labels)=>adapter.saveStickerLabels?.({kind:message.kind,target:message.conversation_id,labels})??Promise.resolve(),
+  sendSticker: (message,id,options)=>adapter.sendSticker?.({kind:message.kind,target:message.conversation_id,id,...options})??Promise.reject(new Error('unsupported_capability: stickerSend')),
+  sendVoice: (message, text, options) => adapter.sendVoiceText?.({ kind: message.kind, target: message.conversation_id, text, deliveryId: options?.deliveryId })??Promise.reject(new Error('unsupported_capability: voiceSend')),
+  voiceReplyFor: message => adapter.voiceCapability?.({ kind: message.kind, target: message.conversation_id }).then(result => result.voice === true)??Promise.resolve(false),
+  sendQuote: (message,text,options)=>adapter.sendReply?.({kind:message.kind,target:message.conversation_id,text,...options})??Promise.reject(new Error('unsupported_capability: quoteReply')),
+  quoteReplyFor: message=>adapter.quoteCapability?.({kind:message.kind,target:message.conversation_id}).then(result=>result.quote===true)??Promise.resolve(false),
+  releaseSend: (message, batchId) => adapter.releaseTextBatch?.({ batchId })??Promise.resolve(),
   send: (message, text, options) => adapter.sendText({ kind: message.kind, target: message.conversation_id, text,deliveryId:options?.deliveryId,batch:options?.batch }), log });
 const memberSettings=()=>config.search_policy_file?JSON.parse(fs.readFileSync(config.search_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat;
 const memberHistory=scopeHistory(baseHistoryStore,()=> 'assistant-chat',{fixedMode:'assistant-chat'});
@@ -148,7 +163,28 @@ if (sendPrivateTest) adapter.once('open', () => {
 });
 await Promise.all([connection.check({force:true}),memberConnection.check({force:true})]);connection.start();memberConnection.start();
 await adapter.start();
-log(`[Social] reverse OneBot listening on 127.0.0.1:${wechat.onebot?.server?.port ?? 11229}${wechat.onebot?.server?.path ?? '/ws'}`);
+if (wechat.adapter === 'agent-wechat') {
+  statusServer = http.createServer((req, res) => {
+    if (req.method !== 'GET' || req.url !== '/status') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+      return;
+    }
+    const connected = adapter.stats.connected === true;
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ project: 'WeChatAgent', component: 'adapter', statusVersion: 1,
+      backend: 'agent-wechat', pid: process.pid, projectRoot: path.resolve(root), ready: connected,
+      ob_connected: connected, reader_connected: connected, sender_connected: connected,
+      sender_account_verified: !!wechat.agentWechat?.accountId, hook_connected: false,
+      hook_account_verified: false, version: 'agent-wechat', received: adapter.stats.messages,
+      sent: adapter.stats.sends, last_error: '' }));
+  });
+  await new Promise((resolve, reject) => {
+    statusServer.once('error', reject);
+    statusServer.listen(wechat.ports?.adapter ?? 8766, '127.0.0.1', resolve);
+  });
+}
+log(wechat.adapter==='agent-wechat'?'[Social] Agent WeChat HTTP/SSE transport connected':`[Social] reverse OneBot listening on 127.0.0.1:${wechat.onebot?.server?.port ?? 11229}${wechat.onebot?.server?.path ?? '/ws'}`);
 const replayTimer = setInterval(() => {
   for (const key of buffer.keys()) engine.replay(key);
   for (const key of memberBuffer.keys()) memberEngine.replay(key);
@@ -157,6 +193,6 @@ const noticeDelivery=createAssistantNoticeDelivery({adapter,plugin,settingsFor:(
 const assistantNoticeTimer=setInterval(()=>void noticeDelivery.tick(),5000);
 const proactiveTimer=setInterval(()=>void proactive.tick(),60000);void proactive.tick();
 const contextTimer = setInterval(() => void contextMaintenance.tick(), 30000); void contextMaintenance.tick();
-const stop = async () => { voiceIngress.stop(); clearInterval(contextTimer);contextMaintenance.stop();clearInterval(proactiveTimer);noticeDelivery.stop();clearInterval(replayTimer);clearInterval(assistantNoticeTimer); connection.stop();memberConnection.stop();engine.stop();memberEngine.stop(); await adapter.stop(); historyStore.close(); process.exit(0); };
+const stop = async () => { voiceIngress.stop(); clearInterval(contextTimer);contextMaintenance.stop();clearInterval(proactiveTimer);noticeDelivery.stop();clearInterval(replayTimer);clearInterval(assistantNoticeTimer); connection.stop();memberConnection.stop();engine.stop();memberEngine.stop(); await adapter.stop(); if(statusServer?.listening)await new Promise(resolve=>statusServer.close(resolve)); historyStore.close(); process.exit(0); };
 process.once('SIGINT', () => void stop());
 process.once('SIGTERM', () => void stop());

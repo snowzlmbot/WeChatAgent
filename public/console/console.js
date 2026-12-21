@@ -391,6 +391,9 @@ function field(
   if (transform === 'seconds') value /= 1000;
   const id = 'field-' + path.replaceAll('.', '-');
   const attrs = `id="${id}" data-path="${path}" data-transform="${transform}" ${min !== undefined ? `min="${min}"` : ''} ${max !== undefined ? `max="${max}"` : ''} ${step ? `step="${step}"` : ''} ${required ? 'required' : ''}`;
+  if (path === 'runtime.sender' && options && !options.some(([optionValue]) => optionValue === 'agent-wechat')) {
+    options = [...options, ['agent-wechat', 'Agent WeChat HTTP/SSE（跨平台）']];
+  }
   const choices =
     options &&
     (options.some(([optionValue]) => String(optionValue) === String(value))
@@ -962,7 +965,42 @@ async function chooseAssistantAdmin() {
   });
   await search();
 }
+function agentWechatCard() {
+  const status = state.agentWechatStatus ?? {};
+  const operation = state.agentWechatOperation;
+  const qr = state.agentWechatQr;
+  return '<section class="card agent-wechat-setup">'
+    + header('Agent WeChat 连接', '连接跨平台 Agent WeChat daemon。WeChatAgent 复用现有 DSH 插件处理聊天与任务。', '<span class="status-tag ' + (status.ok ? 'ok' : 'warn') + '">' + (status.ok ? '在线' : '待连接') + '</span>', 'plug')
+    + '<div class="form-grid">'
+    + field('Agent WeChat API 地址', 'agentWechat.baseUrl', { full: true, placeholder: 'http://127.0.0.1:6174', help: '本机 daemon 使用 loopback HTTP；远程 daemon 使用 HTTPS。' })
+    + field('Agent WeChat 账号 ID', 'agentWechat.accountId', { full: true, placeholder: '登录成功后自动填入', help: '首次登录可留空，应用会创建 primary 账号。' })
+    + toggle('由桌面应用管理本机 daemon', 'agentWechat.localDaemon', '关闭后连接已运行的外部 Agent WeChat daemon。')
+    + '</div><div class="field full space-top"><label for="agent-wechat-token">API token</label><input id="agent-wechat-token" type="password" autocomplete="new-password" placeholder="'
+    + (status.configured ? '已有 token；留空保留原值' : '粘贴 daemon owner token')
+    + '"><small>Token 保存在本机独立文件中，不写入项目配置或日志。</small></div>'
+    + '<div class="button-row space-top"><button class="button" data-agent-wechat="save-token">保存 API token</button><button class="button" data-agent-wechat="check">检查连接</button><button class="button primary" data-agent-wechat="login">登录微信账号并获取二维码</button><button class="button" data-action="start">启动服务</button></div>'
+    + '<p class="reader-progress" id="agent-wechat-progress" role="status" aria-live="polite">'
+    + escapeHtml(operation?.state ? '登录状态：' + operation.state : status.account ? (status.account.authenticated ? '账号已登录。' : '账号尚未登录。') : '保存 API token 后可开始登录。')
+    + '</p>'
+    + (qr ? '<div class="agent-wechat-qr"><img alt="Agent WeChat 登录二维码" src="' + qr + '"><p>请使用微信扫描二维码完成登录。</p></div>' : '')
+    + '<p class="subtle space-top">支持 Windows、macOS 与 Linux 桌面。账号与 API daemon 可以运行在本机或 HTTPS 远程主机；聊天 allowlist 仍由 WeChatAgent 控制。</p></section>';
+}
+function openclawAgentCard() {
+  const status = state.openclawStatus ?? {};
+  return '<section class="card">'
+    + header('OpenClaw agent provider', 'Let an OpenClaw Gateway agent write replies through its agent HTTP API.', '', 'plug')
+    + field('Agent provider', 'agent.provider', { type: 'select', full: true, options: [['dsh', 'DeepSeek Harness（现有能力）'], ['openclaw', 'OpenClaw Gateway agent']] })
+    + '<div class="form-grid">'
+    + field('Gateway HTTP 地址', 'agent.openclaw.baseUrl', { full: true, placeholder: 'http://127.0.0.1:18789', help: '在 OpenClaw 配置中启用 gateway.http.endpoints.chatCompletions。' })
+    + field('Agent ID', 'agent.openclaw.agentId', { full: true, placeholder: 'default', help: '支持 default 或 /v1/models 中列出的 agent ID。' })
+    + '</div><div class="field full"><label for="openclaw-gateway-token">Gateway token</label><input id="openclaw-gateway-token" type="password" autocomplete="new-password" placeholder="'
+    + (status.configured ? '已有 token；留空保留原值' : '粘贴 OpenClaw Gateway token')
+    + '"><small>Token 保存在本机权限受限的独立文件中。OpenClaw agent 使用 Gateway 本身配置的工具与权限。</small></div>'
+    + '<div class="button-row space-top"><button class="button" data-openclaw="save-token">保存 OpenClaw token</button><button class="button" data-openclaw="check">检查 OpenClaw agent</button></div>'
+    + '<p class="subtle">OpenClaw 通过 Agent-target Chat Completions API 回复文本；微信媒体理解、语音识别及 DSH 任务控制仍走 DSH 集成。</p></section>';
+}
 function readerConfigurationCard() {
+  if (state.draft?.runtime?.sender === 'agent-wechat') return agentWechatCard();
   const r = state.reader;
   state.readerDraft ??= { dbPath: r?.dbPath ?? '', myWxid: r?.myWxid ?? '', decryptKey: '' };
   const draft = state.readerDraft;
@@ -1017,12 +1055,20 @@ async function copyPluginPath(button) {
   }
 }
 function connectionsPage() {
+  if (state.draft?.runtime?.sender === 'agent-wechat') {
+    return '<div class="section-stack">'
+      + '<section class="card">' + header('模型连接', '使用你已在 DSH 中配置的模型。', '', 'plug')
+      + '<div class="form-grid">' + field('DSH 程序位置', 'runtime.dshDesktop', { full: true, browse: 'exe', placeholder: '选择 DSH 程序', help: '如果 DSH 已经运行，可直接连接它的插件。' })
+      + field('模型提供方标识', 'dsh.provider', { help: '与 DSH 中的 provider 标识一致。' })
+      + field('模型标识', 'dsh.model', { help: '图片理解需要当前模型支持图片输入。' }) + '</div>'
+      + pluginPathField() + '</section>' + agentWechatCard() + openclawAgentCard() + '</div>';
+  }
   const r = state.reader;
   state.readerDraft ??= { dbPath: r?.dbPath ?? '', myWxid: r?.myWxid ?? '', decryptKey: '' };
   return `<div class="section-stack"><section class="card">${header('模型连接', '使用你已在 DSH 中配置的模型。', '', 'plug')}<div class="form-grid">${field('DSH 程序位置', 'runtime.dshDesktop', { full: true, browse: 'exe', placeholder: '选择 DeepSeek Harness.exe', help: '启动时若 DSH 尚未打开，会尝试打开这个程序。' })}${field('模型提供方标识', 'dsh.provider', { help: '与 DSH 中的 provider 标识一致。' })}${field('模型标识', 'dsh.model', { help: '图片理解需要当前模型支持图片输入。' })}</div>${pluginPathField()}<div class="notice plain">${icon('info')}<span>修改模型后：保存设置 → 在诊断页准备配置 → 从托盘完全退出并重新打开 DSH → 重启服务。</span></div></section>
     <section class="card">${header('微信与读取程序', '选择本机已准备的程序。', '', 'chat')}<div class="form-grid">${field('匹配微信程序位置', 'hook.wechatExecutable', { full: true, browse: 'exe', help: '选择时自动核验版本和发送组件；手动填写路径会在保存时核验。' })}<div class="field"><label for="wechat-client-version">匹配微信版本</label><input id="wechat-client-version" value="${escapeHtml(state.draft?.hook?.expectedVersion ?? state.config?.hook?.expectedVersion ?? '')}" readonly><small>版本由所选程序自动识别，保存后与程序路径一并生效。</small></div>${field('Python 程序位置', 'runtime.python', { full: true, browse: 'exe', help: '选择已有环境的 python.exe，也可填写可用的 Python 命令。' })}</div></section>
     <section class="card">${header('微信发送方式', '前台模拟输入为实验功能：每次发送会把微信切到前台并模拟键盘，约 1–3 秒。', '', 'chat')}<div class="form-grid">${field('发送后端', 'runtime.sender', { type: 'select', options: [['wechat-hook', '原生发送（Hook）'], ['wechat-input', '前台模拟输入（实验，无 OCR）']], full: true })}${field('模拟输入使用的干净微信', 'input.wechatExecutable', { full: true, browse: 'exe', help: '留空使用当前选定的匹配微信。进程已加载 Hook 或存在代理 DLL 时，需要先退出或换用干净客户端。' })}${field('模拟输入 Python 程序（可选）', 'input.python', { full: true, browse: 'exe', help: '留空使用安装包内置运行环境。源码运行时使用项目独立环境。' })}${field('发送按键', 'input.sendKey', { type: 'select', options: [['enter', 'Enter 发送'], ['ctrl-enter', 'Ctrl+Enter 发送']], help: '需与微信“设置 → 快捷键 → 发送消息”一致。' })}${field('单次桌面操作超时 / 秒', 'input.operationTimeoutMs', { type: 'number', transform: 'seconds', min: 5, max: 30 })}${field('你在用电脑时延后发送 / 秒', 'input.idleMs', { type: 'number', transform: 'seconds', min: 0, max: 30, help: '这段时间内有键鼠操作就稍后再发；0 表示不等待。' })}${toggle('暂停模拟输入自动发送', 'input.paused', '保存后立即暂停新的桌面发送操作。')}${toggle('前台录音发语音（实验）', 'input.voiceSend', '需要匹配微信 4.2.0.12 和 VB-CABLE，仅支持文件传输助手。')}</div><p class="subtle">模拟输入用 Ctrl+F 搜索聊天名称、粘贴正文、按发送键完成发送，不做 OCR，不点鼠标，以数据库回执确认送达。白名单聊天的名称不能出现在其他联系人或群名里，否则拒绝发送，请设置唯一的备注名。输入框里有草稿时不会发送。支持文字和普通文件。切换发送后端后，请完全退出原微信，再从控制台打开匹配微信并重启服务。</p><div class="button-row"><button class="button" data-action="input-setup">检查模拟输入依赖</button><button class="button" data-action="hook-check">检查当前发送方式</button></div><h3 class="input-voice-title">前台录音发语音（实验）</h3><p class="subtle">把合成好的语音播放到 VB-CABLE，同时按住微信的录音键，让微信把它录成一条语音消息。需要微信 4.2.0.12，可发给文件传输助手和已获语音识别插件授权的私聊好友，不支持群聊。发出后用数据库里的新消息、服务器消息 ID 和音频比对确认送达。</p>${inputVoiceUI.card()}</section>
-    ${readerConfigurationCard()}
+    ${readerConfigurationCard()}${openclawAgentCard()}
     <section class="card">${header('高级连接选项', '通常无需修改。端口需要互不重复。', '', 'sliders')}<details><summary>展开端口与发送超时设置</summary><div class="form-grid">${field('读取服务端口', 'ports.weflow', { type: 'number', min: 1024, max: 65535 })}${field('消息桥接端口', 'ports.onebot', { type: 'number', min: 1024, max: 65535 })}${field('适配器状态端口', 'ports.adapter', { type: 'number', min: 1024, max: 65535 })}${field('DSH 插件端口', 'ports.dshPlugin', { type: 'number', min: 1024, max: 65535 })}${field('发送后端地址', 'hook.baseUrl', { full: true, help: '必须为本机回环 HTTP 地址，例如 http://127.0.0.1:30001。' })}${field('发送请求超时 / 秒', 'hook.requestTimeoutMs', { type: 'number', transform: 'seconds', min: 1, max: 5, step: 0.1 })}${field('回执等待超时 / 秒', 'hook.receiptTimeoutMs', { type: 'number', transform: 'seconds', min: 1, max: 18, step: 0.1 })}${field('并发发送上限', 'hook.maxConcurrentSends', { type: 'number', min: 1, max: 4, step: 1 })}</div></details></section></div>`;
 }
 function toolsPage() {
@@ -1031,6 +1077,13 @@ function toolsPage() {
   return `<div class="tool-grid"><section class="card">${header('发送组件', '', '', 'tool')}${row('构建原生发送组件', '需已有匹配源码和 C++ 构建工具。', 'hook-build', '构建')}</section><section class="card">${header('客户端维护', '', '', 'shield')}${row('开启客户端写保护', '备份权限与更新器，并保护所选独立微信程序目录。', 'hook-pin', '开启')}${row('解除客户端写保护', '恢复本轮备份的权限及本轮停用的更新器。', 'hook-unpin', '解除')}<p class="subtle space-top">目录保护不保证旧版微信持续可登录。</p></section><section class="card">${header('依赖维护', '通常只供开发环境使用。', '', 'tool')}${row('安装项目依赖', '使用原安装脚本检查或安装依赖。', 'setup', '安装')}</section></div>`;
 }
 function setupPage() {
+  if (state.config?.runtime?.sender === 'agent-wechat') {
+    return '<div class="section-stack"><div class="notice plain">' + icon('shield') + '<span>Agent WeChat daemon 提供跨平台微信连接。请先填写 API token 并完成二维码登录；允许聊天范围仍由本机 WeChatAgent 管理。</span></div>'
+      + '<section class="card">' + header('连接 DSH 模型', '使用你已在 DSH 中配置的模型。', '', 'plug')
+      + '<div class="form-grid">' + field('DSH 程序位置', 'runtime.dshDesktop', { full: true, browse: 'exe', placeholder: '选择 DSH 程序' }) + field('模型提供方标识', 'dsh.provider') + field('模型标识', 'dsh.model') + '</div>' + pluginPathField() + '</section>'
+      + agentWechatCard() + openclawAgentCard()
+      + '<section class="card">' + header('选择允许的聊天', '添加允许的私聊或群聊后，助手才会处理新消息。', '', 'power') + '<div class="button-row"><button class="button primary" data-action="start">启动服务</button><a class="button" href="#chats">选择允许的聊天</a><a class="button" href="#overview">查看连接状态</a></div></section></div>';
+  }
   return `<div class="section-stack"><div class="notice plain">${icon('shield')}<span>此安装包使用独立的本机数据目录。账号、读取凭据和允许的聊天需要由你配置，初始允许的聊天为空。</span></div><p class="subtle"><a class="text-link" href="https://github.com/sourcepro5/WeChatAgent" target="_blank" rel="noopener noreferrer">觉得好用去GitHub上点个star吧 ${icon('arrow')}</a></p><div class="tool-grid setup-grid">
     <section class="card">${header('检查运行环境', 'Node.js、Python 和读取依赖均已内置。', '', 'check')}<p class="modal-description">不需要安装开发工具或系统 Python。可先检查安装文件是否完整。</p><button class="button" data-action="setup">验证内置环境</button></section>
     <section class="card">${header('登录匹配微信', '使用连接设置中选择的匹配客户端。', '', 'chat')}<p class="modal-description">打开微信并登录自己的账号，等待消息同步。当前配置的微信版本为 ${escapeHtml(state.config?.hook?.expectedVersion ?? '4.1.10.27')}；如果微信要求升级，请保留提示并检查兼容性。</p><button class="button" data-action="wechat-open">打开微信</button> <button class="button" data-repair-wechat>修复微信连接…</button></section>
@@ -1067,7 +1120,11 @@ async function renderPage() {
     if (page === 'chats') markup = await chatsPage();
     if (page === 'roles') markup = rolesPage();
     if (page === 'settings') {
-      if (state.settingsSection === 'connections' && !state.reader) state.reader = await api('/api/reader-config');
+      if (state.settingsSection === 'connections' && state.config?.runtime?.sender === 'agent-wechat') {
+        state.agentWechatStatus = await api('/api/agent-wechat/status').catch(() => ({ configured: false }));
+        state.openclawStatus = await api('/api/openclaw/status').catch(() => ({ configured: false }));
+      }
+      else if (state.settingsSection === 'connections' && !state.reader) state.reader = await api('/api/reader-config');
       markup = await workspaceLayout.settingsPage();
     }
     if (page === 'extensions')
@@ -1077,7 +1134,11 @@ async function renderPage() {
     if (page === 'memory') markup = await memoryUI.page();
     if (page === 'plugin') markup = await extensionUI.pluginPage(state.pluginPage);
     if (page === 'setup') {
-      if (!state.reader) state.reader = await api('/api/reader-config');
+      if (state.config?.runtime?.sender === 'agent-wechat') {
+        state.agentWechatStatus = await api('/api/agent-wechat/status').catch(() => ({ configured: false }));
+        state.openclawStatus = await api('/api/openclaw/status').catch(() => ({ configured: false }));
+      }
+      else if (!state.reader) state.reader = await api('/api/reader-config');
       markup = setupPage();
     }
   } catch (error) {
@@ -1537,9 +1598,111 @@ document.addEventListener('change', event => {
     updateDraftUI();
   }
 });
+async function agentWechatAction(button) {
+  const action = button.dataset.agentWechat;
+  button.disabled = true;
+  try {
+    if (action === 'save-token') {
+      const token = $('#agent-wechat-token')?.value ?? '';
+      if (!token.trim()) throw new Error('请输入 Agent WeChat API token。');
+      await api('/api/agent-wechat/token', { token });
+      $('#agent-wechat-token').value = '';
+      toast('API token 已安全保存。');
+      state.agentWechatStatus = await api('/api/agent-wechat/status');
+      await renderPage();
+      return;
+    }
+    if (action === 'check') {
+      state.agentWechatStatus = await api('/api/agent-wechat/status');
+      await renderPage();
+      toast(state.agentWechatStatus.ok ? 'Agent WeChat daemon 已连接。' : 'Daemon 可访问；请确认账号登录状态。');
+      return;
+    }
+    if (action === 'login') {
+      const login = await api('/api/agent-wechat/login', {});
+      state.agentWechatLogin = login;
+      state.agentWechatOperation = { id: login.operationId, state: login.state ?? 'queued' };
+      state.agentWechatQr = '';
+      await renderPage();
+      toast('二维码登录已启动。');
+      void pollAgentWechatLogin();
+      return;
+    }
+  } catch (error) {
+    toast(error.message || 'Agent WeChat 操作失败。');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function pollAgentWechatLogin() {
+  const login = state.agentWechatLogin;
+  if (!login?.accountId || !login?.operationId) return;
+  const deadline = Date.now() + 5 * 60 * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const operation = await api('/api/agent-wechat/login/operation?accountId=' + encodeURIComponent(login.accountId) + '&operationId=' + encodeURIComponent(login.operationId));
+      state.agentWechatOperation = operation;
+      if (['awaiting_scan', 'awaiting_approval'].includes(operation.state) && !state.agentWechatQr) {
+        const result = await api('/api/agent-wechat/login/qr?accountId=' + encodeURIComponent(login.accountId) + '&operationId=' + encodeURIComponent(login.operationId));
+        if (result.imageBase64) state.agentWechatQr = 'data:image/png;base64,' + result.imageBase64;
+      }
+      if (['succeeded', 'failed', 'cancelled', 'needs_review'].includes(operation.state)) {
+        state.agentWechatStatus = await api('/api/agent-wechat/status').catch(() => ({ configured: true }));
+        if (operation.state === 'succeeded') {
+          const updated = await api('/api/config');
+          state.config = updated.config;
+          state.draft = structuredClone(updated.config);
+          state.revision = updated.revision;
+        }
+        await renderPage();
+        if (operation.state === 'succeeded') {
+          toast('Agent WeChat 登录完成，正在连接消息桥。');
+          await runAction('start');
+        } else toast('登录流程结束：' + operation.state);
+        return;
+      }
+      if (state.page === 'settings' && state.settingsSection === 'connections' || state.page === 'setup') await renderPage();
+    } catch (error) {
+      if (Date.now() + 5000 >= deadline) toast(error.message);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+  state.agentWechatOperation = { ...state.agentWechatOperation, state: 'timeout' };
+  if (state.page === 'settings' && state.settingsSection === 'connections' || state.page === 'setup') await renderPage();
+}
+
+async function openClawAction(button) {
+  const action = button.dataset.openclaw;
+  button.disabled = true;
+  try {
+    if (action === 'save-token') {
+      const token = $('#openclaw-gateway-token')?.value ?? '';
+      if (!token.trim()) throw new Error('请输入 OpenClaw Gateway token。');
+      await api('/api/openclaw/token', { token });
+      $('#openclaw-gateway-token').value = '';
+      state.openclawStatus = await api('/api/openclaw/status');
+      await renderPage();
+      toast('OpenClaw Gateway token 已保存。');
+      return;
+    }
+    if (action === 'check') {
+      state.openclawStatus = await api('/api/openclaw/status');
+      await renderPage();
+      toast(state.openclawStatus.ready ? 'OpenClaw agent 已连接。' : 'OpenClaw Gateway 尚未返回所选 agent。');
+    }
+  } catch (error) {
+    toast(error.message || 'OpenClaw Gateway 操作失败。');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
+  if (button.dataset.openclaw) return openClawAction(button);
+  if (button.dataset.agentWechat) return agentWechatAction(button);
   if (
     button.hasAttribute('data-repair-wechat') ||
     (button.id === 'job-recovery' && button.dataset.hookRepair === 'true')

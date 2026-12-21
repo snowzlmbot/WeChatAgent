@@ -8,6 +8,37 @@ import crypto from 'node:crypto';
 import {imageBlocks,offloadCompletedImages,offloadCompletedSessionImages} from '../packages/dsh-social-bridge-plugin/image-input.mjs';
 import {normalizeOneBotEvent} from '../components/qq-bridge/src/onebot/normalize.js';
 
+test('Agent WeChat image references are conversation-bound and fetch only a bounded thumbnail',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'wechat-agent-image-'));
+  fs.mkdirSync(path.join(root,'state/agent-wechat'),{recursive:true});
+  const accountId='account-1',messageId='remote-image-1',kind='group',conversationId='123';
+  const imageId=crypto.createHash('sha256').update('agent-wechat-image\0'+accountId+'\0'+messageId).digest('hex');
+  const token='fixture-agent-wechat-token',bytes=Buffer.from('bounded thumbnail bytes'),saved=[];
+  const server=http.createServer((request,response)=>{
+    assert.equal(request.headers.authorization,'Bearer '+token);
+    assert.equal(request.url,'/v1/accounts/account-1/messages/remote-image-1/image?quality=thumbnail');
+    response.writeHead(200,{'content-type':'image/jpeg','content-length':bytes.length});response.end(bytes);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true});});
+  fs.writeFileSync(path.join(root,'state/wechat-io-config.json'),JSON.stringify({
+    reader_base_url:'http://127.0.0.1:'+server.address().port,
+    reader_token:'unused-reader-token',
+    agent_wechat:{enabled:true,base_url:'http://127.0.0.1:'+server.address().port,account_id:accountId},
+  }));
+  fs.writeFileSync(path.join(root,'state/agent-wechat/api-token.txt'),token,{mode:0o600});
+  fs.writeFileSync(path.join(root,'state/agent-wechat/image-map.json'),JSON.stringify({
+    version:1,accountId,entries:{[imageId]:{messageId,threadId:'group-thread',kind,conversationId}},
+  }));
+  const services={llm:{resolveModelInfo:async()=>({inputModalities:['text','image']})},attachments:{saveImage:async image=>{saved.push(image);return {attachmentId:'sha256:fixture',mediaType:image.mediaType};}}};
+  const blocks=await imageBlocks({get:name=>services[name]},root,'wechat:group:123',[{id:imageId}],'fixture-provider','fixture-model');
+  assert.equal(blocks.length,2);
+  assert.match(blocks[0].text,/仅提供微信本地缩略图/);
+  assert.equal(blocks[1].type,'image');
+  assert.deepEqual(saved[0].data,bytes);
+  await assert.rejects(imageBlocks({get:name=>services[name]},root,'wechat:group:456',[{id:imageId}],'fixture-provider','fixture-model'),/CONVERSATION_MISMATCH/);
+});
+
 test('image references stay typed through OneBot and reject arbitrary paths',()=>{
   const event={post_type:'message',message_type:'private',user_id:123,message:[{type:'image',data:{file:'wechatagent://image/'+'a'.repeat(64),media_id:'a'.repeat(64)}}]};
   const message=normalizeOneBotEvent('wechat','wechat-onebot',event);

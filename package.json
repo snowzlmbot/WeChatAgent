@@ -6,11 +6,13 @@
   "description": "Personal WeChat AI friend with NT reader, WeChat-Hook, OneBot v11 and an existing DSH Desktop",
   "license": "SEE LICENSES.md",
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=24.16.0"
   },
   "scripts": {
     "console": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-desktop.ps1",
     "desktop:build": "node scripts/build-desktop.mjs",
+    "desktop:build:portable": "node scripts/build-portable-desktop.mjs",
+    "test:portable-runtime": "node scripts/test-portable-runtime.mjs",
     "installer:runtime": "node scripts/prepare-installer-runtime.mjs",
     "installer:build": "node scripts/build-installer.mjs",
     "console:web": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-console.ps1",
@@ -73,8 +75,17 @@
     "7zip-bin": "5.2.0",
     "electron": "41.1.1",
     "electron-builder": "26.8.1",
-    "sharp": "0.34.5",
-    "resedit": "1.7.2"
+    "resedit": "1.7.2",
+    "sharp": "0.34.5"
   },
-  "releaseVersion": "0.4.6.1"
+  "releaseVersion": "0.4.6.1",
+  "allowScripts": {
+    "electron@41.1.1": true,
+    "sharp@0.34.5": true,
+    "@agent-wechat/cli": false
+  },
+  "dependencies": {
+    "@agent-wechat/cli": "4.13.0",
+    "htmlparser2": "10.0.0"
+  }
 }

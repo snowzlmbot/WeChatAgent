@@ -17,6 +17,8 @@
 WeChatAgent 支持好友和群聊的人格对话与独立上下文。连接 DeepSeek Harness（DSH），还能通过微信交办已授权的任务。
 有问题可以添加Q群：550582874
 
+跨平台桌面版支持 Windows、macOS 与 Linux，并可连接 [Agent WeChat daemon](docs/MULTIPLATFORM.md)；保留现有 Windows Hook、读取器与 DSH 集成。桌面设置还可选择 OpenClaw Gateway agent 作为文本回复 provider。
+
 **[下载 Windows 安装器](https://github.com/sourcepro5/WeChatAgent/releases/tag/v0.4.6.1)** · [快速开始](#快速开始) · [语音设置](#语音设置) · [插件下载](#插件安装) · [使用教程](#使用教程) · [发布说明](RELEASE_NOTES.md)
 
 
@@ -243,6 +245,7 @@ DSH 0.2.2 调整了工具附加流程，WeChatAgent 0.4.2 及更早版本可能�
 
 - [项目目录](docs/PROJECT_LAYOUT.md)
 - [构建说明](docs/INSTALLER_RELEASE.md#构建)
+- [跨平台桌面与 agent provider](docs/MULTIPLATFORM.md)
 - [插件开发](docs/PLUGIN_DEVELOPMENT.md)
 
 

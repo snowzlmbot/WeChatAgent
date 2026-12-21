@@ -1,0 +1,84 @@
+name: Multiplatform desktop
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable-desktop:
+    name: '${{ matrix.platform }} desktop build and runtime'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS ARM64
+            os: macos-15
+            kind: macos
+          - platform: Linux x64
+            os: ubuntu-24.04
+            kind: linux
+          - platform: Windows x64
+            os: windows-2025
+            kind: windows
+    runs-on: '${{ matrix.os }}'
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          cache: npm
+      - if: matrix.kind == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: npm ci
+        env:
+          AGENT_WECHAT_SKIP_NATIVE_INSTALL: '1'
+      - run: npm run desktop:build:portable
+      - name: Run service runtime smoke on macOS
+        if: matrix.kind == 'macos'
+        run: >-
+          node scripts/test-portable-runtime.mjs
+          release/portable/mac-arm64/WeChatAgent.app/Contents/Resources/project
+          release/portable/mac-arm64/WeChatAgent.app/Contents/Resources/agent-wechat-cli
+      - name: Launch packaged desktop on macOS
+        if: matrix.kind == 'macos'
+        run: >-
+          node scripts/test-portable-desktop.mjs
+          release/portable/mac-arm64/WeChatAgent.app/Contents/MacOS/WeChatAgent
+          "$RUNNER_TEMP/wechatagent-desktop-data"
+      - name: Extract AppImage and run service runtime smoke on Linux
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x release/portable/WeChatAgent-*-x64.AppImage
+          APPIMAGE=$(find release/portable -maxdepth 1 -name 'WeChatAgent-*-x64.AppImage' -print -quit)
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
+          PROJECT=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/project/deployment.json' -print -quit)
+          CLI=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/agent-wechat-cli/scripts/native-runtime.mjs' -print -quit)
+          node scripts/test-portable-runtime.mjs "$(dirname "$PROJECT")" "$(dirname "$(dirname "$CLI")")"
+          xvfb-run -a node scripts/test-portable-desktop.mjs "$RUNNER_TEMP/squashfs-root/AppRun" "$RUNNER_TEMP/wechatagent-desktop-data" --no-sandbox
+      - name: Extract Windows ZIP and run service runtime smoke
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem release/portable/WeChatAgent-*-x64.zip | Select-Object -First 1
+          $extract = Join-Path $env:RUNNER_TEMP 'wechatagent-portable'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract
+          $projectFile = Get-ChildItem $extract -Filter deployment.json -Recurse | Where-Object { $_.Directory.Name -eq 'project' } | Select-Object -First 1
+          $runtimeFile = Get-ChildItem $extract -Filter native-runtime.mjs -Recurse | Select-Object -First 1
+          if (-not $projectFile -or -not $runtimeFile) { throw 'Portable project or Agent WeChat CLI was not packaged' }
+          node scripts/test-portable-runtime.mjs $projectFile.Directory.FullName (Split-Path (Split-Path $runtimeFile.FullName))
+          $desktop = Get-ChildItem $extract -Filter WeChatAgent.exe -File -Recurse | Select-Object -First 1
+          if (-not $desktop) { throw 'Packaged WeChatAgent executable was not found' }
+          node scripts/test-portable-desktop.mjs $desktop.FullName (Join-Path $env:RUNNER_TEMP 'wechatagent-desktop-data')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wechatagent-${{ runner.os }}-${{ runner.arch }}
+          path: release/portable/WeChatAgent-*
+          if-no-files-found: error

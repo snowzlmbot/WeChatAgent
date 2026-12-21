@@ -63,6 +63,7 @@ async function bootstrapDeployment(resourcesPath, dataHome, progress = () => {},
   const manifestFile = path.join(template, 'deployment.json');
   if (!fs.existsSync(manifestFile)) return null;
   const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  if (manifest.portable === true) return bootstrapPortableDeployment(template, dataHome, manifest, progress);
   const wechatVersion=manifest.wechatVersion??'4.1.10.27';
   if(!['4.1.10.27','4.1.15.13','4.2.0.12'].includes(wechatVersion))throw new Error('发行包微信版本无效。');
   if(manifest.bundledWechatVersions&&(manifest.bundledWechatVersions.length!==1||manifest.bundledWechatVersions[0]!==wechatVersion))throw new Error('发行包包含其他微信版本。');
@@ -177,4 +178,46 @@ async function bootstrapDeployment(resourcesPath, dataHome, progress = () => {},
   progress('本机运行环境已准备，正在打开控制台…');
   return { root: workspace, node, python, dataHome, version: manifest.version };
 }
-module.exports = { bootstrapDeployment };
+
+async function bootstrapPortableDeployment(template, dataHome, manifest, progress) {
+  if (!Array.isArray(manifest.files) || manifest.files.length > 50000 || manifest.platforms?.some(item => !['darwin', 'linux', 'win32'].includes(item))) {
+    throw new Error('跨平台发行包清单无效。');
+  }
+  const workspace = path.join(dataHome, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+  for (const relative of manifest.files) {
+    if (typeof relative !== 'string' || !relative || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..') || relative.startsWith('state/') || relative === 'config/wechatagent.json') {
+      throw new Error('跨平台发行包文件清单无效。');
+    }
+    const source = path.join(template, relative);
+    const target = path.join(workspace, relative);
+    const bytes = fs.readFileSync(source);
+    const expected = manifest.sourceHashes?.[relative];
+    if (expected && crypto.createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error('跨平台发行包文件校验失败。');
+    if (relative.startsWith('roles/') && fs.existsSync(target)) continue;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (!fs.existsSync(target) || !fs.readFileSync(target).equals(bytes)) fs.writeFileSync(target, bytes);
+  }
+
+  const configFile = path.join(workspace, 'config', 'wechatagent.json');
+  if (!fs.existsSync(configFile)) {
+    const config = JSON.parse(fs.readFileSync(path.join(workspace, 'config', 'wechatagent.example.json'), 'utf8').replace(/^\uFEFF/, ''));
+    config.runtime.sender = 'agent-wechat';
+    config.runtime.weflowMode = 'agent-wechat';
+    config.runtime.python = '';
+    config.runtime.dshDesktop = '';
+    config.agentWechat = { baseUrl: 'http://127.0.0.1:6174', accountId: '', localDaemon: true };
+    fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + '\n');
+  }
+  for (const directory of ['logs', 'attachments', 'agent-wechat']) fs.mkdirSync(path.join(workspace, 'state', directory), { recursive: true });
+  const distributionFile = path.join(configFile, '..', 'distribution.json');
+  fs.writeFileSync(distributionFile, JSON.stringify({
+    version: manifest.version, buildId: manifest.buildId, installed: true, portable: true,
+    dataHome, node: null, python: null, dshBundled: false, dsh: '', dshHome: '',
+    platforms: manifest.platforms,
+  }, null, 2));
+  progress('本机数据目录已准备，正在打开控制台…');
+  return { root: workspace, node: null, python: null, dataHome, version: manifest.version, portable: true };
+}
+
+module.exports = { bootstrapDeployment, bootstrapPortableDeployment };
