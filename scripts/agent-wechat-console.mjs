@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { windowsPowerShellEnvironment } from './console-process.mjs';
 
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_QR_BYTES = 2 * 1024 * 1024;
@@ -33,7 +34,7 @@ function secureWindowsAcl(file, directory) {
     'Set-Acl -LiteralPath $env:WECHATAGENT_PRIVATE_FILE -AclObject $acl',
   ].join('; ');
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    env: { ...process.env, WECHATAGENT_PRIVATE_FILE: file }, stdio: 'ignore', timeout: 15000, windowsHide: true,
+    env: windowsPowerShellEnvironment({ ...process.env, WECHATAGENT_PRIVATE_FILE: file }), stdio: 'ignore', timeout: 15000, windowsHide: true,
   });
 }
 

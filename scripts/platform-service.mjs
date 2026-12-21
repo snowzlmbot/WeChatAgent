@@ -19,6 +19,7 @@ import { once } from "node:events";
 import { promisify } from "node:util";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { windowsPowerShellEnvironment } from "./console-process.mjs";
 
 const execFile = promisify(nodeExecFile);
 const scriptPath = fileURLToPath(import.meta.url);
@@ -87,7 +88,7 @@ async function setWindowsPrivateAcl(path, directory, env = process.env) {
   ].join('; ');
   try {
     await execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
+      env: windowsPowerShellEnvironment({ ...env, WECHATAGENT_PRIVATE_FILE: path }), timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
     });
   } catch (error) {
     const detail = String(error?.stderr ?? '').trim().slice(-600);
@@ -128,7 +129,7 @@ async function verifyPrivateTokenFile(path, { platform = process.platform, env =
           '[PSCustomObject]@{ owner = $owner; current = $current; rules = $rules } | ConvertTo-Json -Compress -Depth 4',
         ].join('; ');
         const { stdout } = await execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-          env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
+          env: windowsPowerShellEnvironment({ ...env, WECHATAGENT_PRIVATE_FILE: path }), timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
         });
         try { return JSON.parse(stdout); } catch { throw new Error('Could not verify the Windows token file ACL'); }
       })();
@@ -332,7 +333,7 @@ async function inspectProcess(pid, platform = process.platform) {
         : "powershell.exe";
       const script = "$ErrorActionPreference='Stop';$p=Get-CimInstance Win32_Process -Filter 'ProcessId=" + pid + "';if($p){[ordered]@{pid=[int]$p.ProcessId;executable=[string]$p.ExecutablePath;commandLine=[string]$p.CommandLine}|ConvertTo-Json -Compress}else{'null'}";
       const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      const { stdout } = await execFile(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true, maxBuffer: 65536, timeout: 5000 });
+      const { stdout } = await execFile(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { env: windowsPowerShellEnvironment(process.env), windowsHide: true, maxBuffer: 65536, timeout: 15000 });
       const value = JSON.parse(stdout.trim() || 'null');
       if (!value || !value.executable || !value.commandLine) return null;
       return { pid: value.pid, executable: await realpath(value.executable).catch(() => resolve(value.executable)), argv: null, commandLine: value.commandLine };
