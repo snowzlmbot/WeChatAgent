@@ -918,7 +918,8 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
         backup(configFile); atomic(configFile, config);
         const agentTransportChanged=previous.config.runtime.sender==='agent-wechat'&&config.runtime.sender==='agent-wechat'&&JSON.stringify(previous.config.agentWechat)!==JSON.stringify(config.agentWechat);
         const agentProviderChanged=(previous.config.agent?.provider??'dsh')!==(config.agent?.provider??'dsh')||JSON.stringify(previous.config.agent?.openclaw)!==JSON.stringify(config.agent?.openclaw);
-        if(JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config))||agentTransportChanged||agentProviderChanged)markPending(JSON.stringify(previous.config.dsh) !== JSON.stringify(config.dsh) || previous.config.ports.dshPlugin !== config.ports.dshPlugin || agentTransportChanged || agentProviderChanged);
+        const dshConfigChanged=JSON.stringify(previous.config.dsh)!==JSON.stringify(config.dsh)||previous.config.ports.dshPlugin!==config.ports.dshPlugin;
+        if(JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config))||agentTransportChanged||agentProviderChanged)markPending(dshConfigChanged);
         return reply(200, { ...snapshot(), ...optionalJson(preferenceFile) });
       }
       if(route==='/api/assistant-feedback')return reply(200,saveFeedback(root,body));

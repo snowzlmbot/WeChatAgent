@@ -461,6 +461,48 @@ function childErrorPromise(child) {
   });
 }
 
+function waitForSpawn(child) {
+  return new Promise((resolveSpawn, rejectSpawn) => {
+    const cleanup = () => {
+      child.removeListener("spawn", onSpawn);
+      child.removeListener("error", onError);
+    };
+    const onSpawn = () => { cleanup(); resolveSpawn(); };
+    const onError = (error) => { cleanup(); rejectSpawn(error); };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+  });
+}
+
+function childHasExited(child) {
+  return child.exitCode != null || child.signalCode != null;
+}
+
+function waitForChildExit(child, timeoutMs = null) {
+  if (childHasExited(child)) return Promise.resolve(true);
+  return new Promise((resolveExit) => {
+    let timer = null;
+    const finish = (exited) => {
+      if (timer !== null) clearTimeout(timer);
+      child.removeListener("exit", onExit);
+      resolveExit(exited);
+    };
+    const onExit = () => finish(true);
+    child.once("exit", onExit);
+    if (timeoutMs !== null) timer = setTimeout(() => finish(false), timeoutMs);
+  });
+}
+
+async function terminateSpawnedChild(child) {
+  if (childHasExited(child)) return;
+  const gracefulExit = waitForChildExit(child, 1000);
+  try { child.kill("SIGTERM"); } catch {}
+  if (await gracefulExit) return;
+  const forcedExit = waitForChildExit(child);
+  try { child.kill("SIGKILL"); } catch {}
+  await forcedExit;
+}
+
 async function spawnOwned(context, runner, { role, executable, args, token, stdinToken = false }) {
   const spawnImpl = runner.spawn ?? nodeSpawn;
   const marker = randomUUID();
@@ -476,52 +518,60 @@ async function spawnOwned(context, runner, { role, executable, args, token, stdi
   }
   const logPrefix = role === "agent-wechat" ? "agent-wechat" : "bridge";
   const logs = [];
+  const openLogImpl = runner.openLog ?? openLog;
   try {
-    logs.push(await openLog(join(context.logsDir, logPrefix + ".stdout.log"), logSecrets));
-    logs.push(await openLog(join(context.logsDir, logPrefix + ".stderr.log"), logSecrets));
+    logs.push(await openLogImpl(join(context.logsDir, logPrefix + ".stdout.log"), logSecrets));
+    logs.push(await openLogImpl(join(context.logsDir, logPrefix + ".stderr.log"), logSecrets));
   } catch (error) {
     await Promise.all(logs.map(log => log.close().catch(() => {})));
     throw error;
   }
-  const child = spawnImpl(executable, args, {
-    argv0,
-    cwd: context.bridgeRoot ?? context.stateDir,
-    detached: false,
-    env,
-    shell: false,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  if (!child || !Number.isSafeInteger(child.pid) || child.pid < 1) throw new Error(`Could not start ${role}`);
-  const observed = await (runner.inspectProcess ?? inspectProcess)(child.pid, runner.platform ?? process.platform);
-  const expectedArgv = [argv0, ...args];
-  if (!observed || observed.executable !== executable || (observed.argv && JSON.stringify(observed.argv) !== JSON.stringify(expectedArgv))) {
-    try {
-      child.kill("SIGTERM");
-    } catch {}
-    throw new Error(`Could not verify the started ${role} process`);
-  }
-  if ((runner.platform ?? process.platform) !== 'win32' && !observed.commandLine?.includes(marker) && !observed.argv?.[0]?.includes(marker)) {
-    try {
-      child.kill("SIGTERM");
-    } catch {}
-    throw new Error(`Could not verify the ${role} process marker`);
-  }
-  const entry = {
-    pid: child.pid,
-    executable,
-    marker,
-    startedAt: new Date().toISOString(),
-    ...(observed.argv ? { argv: observed.argv } : { commandLine: observed.commandLine }),
-  };
-  logs[0].stream(child.stdout);
-  logs[1].stream(child.stderr);
-  if (stdinToken) {
-    if (!child.stdin) {
-      throw new Error("Could not write the local token through the private stdin pipe");
+  let child;
+  let didSpawn = false;
+  try {
+    child = spawnImpl(executable, args, {
+      argv0,
+      cwd: context.bridgeRoot ?? context.stateDir,
+      detached: false,
+      env,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    if (!child) throw new Error(`Could not start ${role}`);
+    // Keep an error listener after spawn so a late ChildProcess error is also handled.
+    child.on("error", () => {});
+    await waitForSpawn(child);
+    didSpawn = true;
+    if (!Number.isSafeInteger(child.pid) || child.pid < 1) throw new Error(`Could not start ${role}`);
+    const observed = await (runner.inspectProcess ?? inspectProcess)(child.pid, runner.platform ?? process.platform);
+    const expectedArgv = [argv0, ...args];
+    if (!observed || observed.executable !== executable || (observed.argv && JSON.stringify(observed.argv) !== JSON.stringify(expectedArgv))) {
+      throw new Error(`Could not verify the started ${role} process`);
     }
-    child.stdin.end(token);
+    if ((runner.platform ?? process.platform) !== 'win32' && !observed.commandLine?.includes(marker) && !observed.argv?.[0]?.includes(marker)) {
+      throw new Error(`Could not verify the ${role} process marker`);
+    }
+    const entry = {
+      pid: child.pid,
+      executable,
+      marker,
+      startedAt: new Date().toISOString(),
+      ...(observed.argv ? { argv: observed.argv } : { commandLine: observed.commandLine }),
+    };
+    logs[0].stream(child.stdout);
+    logs[1].stream(child.stderr);
+    if (stdinToken) {
+      if (!child.stdin) throw new Error("Could not write the local token through the private stdin pipe");
+      child.stdin.end(token);
+    }
+    return { child, entry, logs, args, marker };
+  } catch (error) {
+    if (child && (didSpawn || Number.isSafeInteger(child.pid) && child.pid > 0) && !childHasExited(child)) {
+      try { await terminateSpawnedChild(child); } catch {}
+    }
+    await Promise.all(logs.map(log => log.close().catch(() => {})));
+    throw error;
   }
-  return { child, entry, logs, args, marker };
 }
 
 async function verifyHub(context, childEntry, runner) {

@@ -33,4 +33,6 @@ Run the isolated local runtime smoke against the built app's project and `agent-
 
 The smoke starts the packaged native daemon, checks its authenticated status and account API, and stops it without signing into a live account. The `.github/workflows/multiplatform.yml` matrix performs the build and smoke on macOS ARM64, Linux x64, and Windows x64.
 
+The workflow also launches the packaged Electron app with a separate test data directory, starts its Agent WeChat daemon through the desktop control path, checks the native daemon status, and confirms the daemon is stopped when requested. This exercises each platform's bundled Node runtime and the app-to-service wiring without creating or signing in to an account.
+
 The Windows Hook, NT reader, and foreground-input senders still require the Windows installation/build path; they are not prerequisites for the cross-platform Agent WeChat transport.

@@ -14,31 +14,66 @@ import {
 const TOKEN = "fixture-platform-token-0123456789abcdef";
 
 class FakeChild extends EventEmitter {
-  constructor(pid) {
+  constructor(pid, { spawnError = null, emitSpawn = true, hasStdin = true, ignoreTerm = false } = {}) {
     super();
     this.pid = pid;
     this.exitCode = null;
     this.signalCode = null;
     this.killed = false;
-    this.stdin = new PassThrough();
+    this.ignoreTerm = ignoreTerm;
+    this.killSignals = [];
+    this.stdin = hasStdin ? new PassThrough() : null;
     this.stdout = new PassThrough();
     this.stderr = new PassThrough();
     this.tokenBytes = [];
-    this.stdin.on("data", (chunk) => this.tokenBytes.push(Buffer.from(chunk)));
+    this.stdin?.on("data", (chunk) => this.tokenBytes.push(Buffer.from(chunk)));
+    queueMicrotask(() => {
+      if (spawnError) this.emit("error", spawnError);
+      else if (emitSpawn) this.emit("spawn");
+    });
   }
 
   unref() {}
 
   kill(signal) {
     this.killed = true;
+    this.killSignals.push(signal);
+    if (signal === "SIGTERM" && this.ignoreTerm) return true;
     this.signalCode = signal;
     this.exitCode = 0;
-    this.stdin.end();
+    this.stdin?.end();
     this.stdout.end();
     this.stderr.end();
     this.emit("exit", 0, signal);
     return true;
   }
+}
+
+function trackedLogs(runner) {
+  const opened = [];
+  runner.openLog = async (path) => {
+    const log = {
+      path,
+      closed: false,
+      stream() {},
+      async close() { this.closed = true; },
+    };
+    opened.push(log);
+    return log;
+  };
+  return opened;
+}
+
+function serviceOptions(value) {
+  return {
+    config: value.config,
+    stateDir: value.stateDir,
+    cliRoot: join(value.root, "cli"),
+    bridgeRoot: value.bridgeRoot,
+    bridgeScriptPath: value.bridgeScriptPath,
+    bridgeConfigPath: value.bridgeConfigPath,
+    startupTimeoutMs: 1000,
+  };
 }
 
 async function fixture(t, { localDaemon = true } = {}) {
@@ -331,4 +366,64 @@ test("log file setup failure is detected before spawning the daemon", async (t) 
   };
   await assert.rejects(startPlatformService(options, value.runner));
   assert.equal(value.spawnCalls.length, 0);
+});
+
+test("spawn error closes opened logs and preserves the original error", async (t) => {
+  const value = await fixture(t);
+  const opened = trackedLogs(value.runner);
+  const spawnError = new Error("fixture native spawn error");
+  value.runner.spawn = () => new FakeChild(undefined, { spawnError });
+
+  await assert.rejects(startPlatformService(serviceOptions(value), value.runner), error => error === spawnError);
+  assert.equal(opened.length, 2);
+  assert(opened.every(log => log.closed));
+});
+
+test("synchronous spawn failure closes opened logs and preserves the original error", async (t) => {
+  const value = await fixture(t);
+  const opened = trackedLogs(value.runner);
+  const spawnError = new Error("fixture synchronous spawn error");
+  value.runner.spawn = () => { throw spawnError; };
+
+  await assert.rejects(startPlatformService(serviceOptions(value), value.runner), error => error === spawnError);
+  assert.equal(opened.length, 2);
+  assert(opened.every(log => log.closed));
+});
+
+test("process identity failure terminates and waits for the child, closes logs, and preserves the error", async (t) => {
+  const value = await fixture(t);
+  const opened = trackedLogs(value.runner);
+  const originalSpawn = value.runner.spawn;
+  value.runner.spawn = (...args) => {
+    const child = originalSpawn(...args);
+    child.ignoreTerm = true;
+    return child;
+  };
+  value.runner.inspectProcess = async () => null;
+
+  await assert.rejects(startPlatformService(serviceOptions(value), value.runner), /Could not verify the started agent-wechat process/);
+  const child = value.children[0];
+  assert(child.killed);
+  assert.deepEqual(child.killSignals, ["SIGTERM", "SIGKILL"]);
+  assert.equal(child.signalCode, "SIGKILL");
+  assert.equal(child.exitCode, 0);
+  assert(opened.every(log => log.closed));
+});
+
+test("missing stdin terminates and waits for the child, closes logs, and preserves the error", async (t) => {
+  const value = await fixture(t);
+  const opened = trackedLogs(value.runner);
+  const originalSpawn = value.runner.spawn;
+  value.runner.spawn = (...args) => {
+    const child = originalSpawn(...args);
+    child.stdin = null;
+    return child;
+  };
+
+  await assert.rejects(startPlatformService(serviceOptions(value), value.runner), /Could not write the local token through the private stdin pipe/);
+  const child = value.children[0];
+  assert(child.killed);
+  assert.equal(child.signalCode, "SIGTERM");
+  assert.equal(child.exitCode, 0);
+  assert(opened.every(log => log.closed));
 });
