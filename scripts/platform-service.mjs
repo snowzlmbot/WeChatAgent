@@ -87,10 +87,12 @@ async function setWindowsPrivateAcl(path, directory, env = process.env) {
   ].join('; ');
   try {
     await execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
+      env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
     });
-  } catch {
-    throw new Error('Could not restrict Windows private-file ACL');
+  } catch (error) {
+    const detail = String(error?.stderr ?? '').trim().slice(-600);
+    const code = typeof error?.code === 'string' ? ' (' + error.code + ')' : '';
+    throw new Error('Could not restrict Windows private-file ACL' + code + (detail ? ': ' + detail : ''));
   }
 }
 
@@ -126,7 +128,7 @@ async function verifyPrivateTokenFile(path, { platform = process.platform, env =
           '[PSCustomObject]@{ owner = $owner; current = $current; rules = $rules } | ConvertTo-Json -Compress -Depth 4',
         ].join('; ');
         const { stdout } = await execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-          env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
+          env: { ...env, WECHATAGENT_PRIVATE_FILE: path }, timeout: 15000, maxBuffer: 64 * 1024, windowsHide: true,
         });
         try { return JSON.parse(stdout); } catch { throw new Error('Could not verify the Windows token file ACL'); }
       })();
@@ -174,7 +176,7 @@ async function prepareContext(options, runner = {}) {
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("Server config must be a regular file");
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    await writePrivateFile(serverConfigPath, "schemaVersion = 1\n");
+    await writePrivateFile(serverConfigPath, "schemaVersion = 1\n", privatePathOptions());
   }
   const tokenPath = join(dataDir, "token");
   let token;
@@ -201,15 +203,11 @@ async function prepareContext(options, runner = {}) {
     }
   }
   token = tokenValue(token);
-  await writePrivateFile(join(dataDir, "api-token.txt"), token + String.fromCharCode(10));
-  await writePrivateFile(tokenPath, `${token}\n`);
+  await writePrivateFile(join(dataDir, "api-token.txt"), token + String.fromCharCode(10), privatePathOptions());
+  await writePrivateFile(tokenPath, `${token}\n`, privatePathOptions());
   await verifyPrivateTokenFile(join(dataDir, "api-token.txt"), verifyTokenFile());
   await verifyPrivateTokenFile(tokenPath, verifyTokenFile());
 
-  if (platform === 'win32') {
-    await (runner.secureWindowsAcl ?? setWindowsPrivateAcl)(join(dataDir, "api-token.txt"), false, env);
-    await (runner.secureWindowsAcl ?? setWindowsPrivateAcl)(tokenPath, false, env);
-  }
   const localDaemon = agentWechat.localDaemon !== false;
   const port = localDaemon ? parsePort(agentWechat) : null;
   const baseUrl = localDaemon

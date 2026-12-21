@@ -33,7 +33,7 @@ function secureWindowsAcl(file, directory) {
     'Set-Acl -LiteralPath $env:WECHATAGENT_PRIVATE_FILE -AclObject $acl',
   ].join('; ');
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    env: { ...process.env, WECHATAGENT_PRIVATE_FILE: file }, stdio: 'ignore', timeout: 5000, windowsHide: true,
+    env: { ...process.env, WECHATAGENT_PRIVATE_FILE: file }, stdio: 'ignore', timeout: 15000, windowsHide: true,
   });
 }
 
