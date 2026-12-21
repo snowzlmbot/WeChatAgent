@@ -827,6 +827,8 @@ export async function startPlatformService(options = {}, runner = {}) {
     marker,
   ];
   const supervisorExecutable = await realpath(process.execPath);
+  const startupFailurePath = join(context.logsDir, "agent-wechat-supervisor-startup.log");
+  await rm(startupFailurePath, { force: true });
   const child = (runner.spawn ?? nodeSpawn)(supervisorExecutable, args, {
     argv0: argvMarker(marker),
     detached: true,
@@ -848,15 +850,16 @@ export async function startPlatformService(options = {}, runner = {}) {
     while (Date.now() < deadline) {
       const record = await readRecord(context.serviceRecordPath);
       if (record) {
+        if (record.phase === "failed") throw new Error(record.error ?? "The platform-service supervisor failed during startup");
         const owners = await verifyRecord(context, record, runner);
         if (!owners.get(record.supervisor.pid)) throw new Error("The platform-service supervisor exited before reporting ready");
         if (record.phase === "ready") {
           const status = await getPlatformServiceStatus({ stateDir: context.stateDir, config: context.config, configPath: context.configPath, env }, runner);
           if (status.healthy) return status;
         }
-        if (record.phase === "failed") throw new Error(record.error ?? "The platform-service supervisor failed during startup");
       } else if (child.exitCode !== null || child.signalCode) {
-        throw new Error("The platform-service supervisor exited before reporting ready");
+        const detail = await readFile(startupFailurePath, "utf8").catch(() => "");
+        throw new Error(detail.trim() || "The platform-service supervisor exited before reporting ready");
       }
       await wait(100);
     }
@@ -926,18 +929,25 @@ export async function stopPlatformService(options = {}, runner = {}) {
 
 async function supervisorMain(options) {
   const runner = {};
-  const context = await prepareContext(options, runner);
-  context.env = process.env;
-  const handle = await startSupervisor(context, runner);
-  const stopSignal = new Promise((resolveSignal) => {
-    const receive = (signal) => resolveSignal(signal);
-    process.once("SIGTERM", receive);
-    process.once("SIGINT", receive);
-    process.once("SIGHUP", receive);
-  });
-  const exits = handle.children.map(({ child }) => childErrorPromise(child));
-  await Promise.race([stopSignal, ...exits]);
-  await handle.shutdown();
+  try {
+    const context = await prepareContext(options, runner);
+    context.env = process.env;
+    const handle = await startSupervisor(context, runner);
+    const stopSignal = new Promise((resolveSignal) => {
+      const receive = (signal) => resolveSignal(signal);
+      process.once("SIGTERM", receive);
+      process.once("SIGINT", receive);
+      process.once("SIGHUP", receive);
+    });
+    const exits = handle.children.map(({ child }) => childErrorPromise(child));
+    await Promise.race([stopSignal, ...exits]);
+    await handle.shutdown();
+  } catch (error) {
+    const logsDir = join(resolve(options.stateDir ?? join(process.cwd(), "state")), "logs");
+    const message = String(error?.message ?? "platform-service supervisor failed").replace(/[\r\n]+/g, " ").slice(0, 4000);
+    try { await mkdir(logsDir, { recursive: true }); await writeFile(join(logsDir, "agent-wechat-supervisor-startup.log"), message + "\n", { mode: 0o600 }); } catch {}
+    throw error;
+  }
 }
 
 function parseArguments(argv) {
