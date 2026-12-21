@@ -13,7 +13,7 @@ app.setAppUserModelId('local.wechatagent.desktop');
 const installedDistribution = app.isPackaged && fs.existsSync(path.join(process.resourcesPath, 'project', 'deployment.json'));
 const legacyHome=path.join(app.getPath('appData'),'WeChatAgent');
 let storage=null,storageFailure=null;
-try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME||(process.platform==='win32'?undefined:path.join(app.getPath('userData'),'data'))});}catch(error){storageFailure=error;}
+try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME||undefined,fallback:path.join(app.getPath('userData'),'data')});}catch(error){storageFailure=error;}
 const deploymentHome = storage?.dataHome || process.env.WECHATAGENT_TEST_DATA_HOME || legacyHome;
 let deployment = null;
 const root = installedDistribution ? path.join(deploymentHome, 'workspace') : projectDirectory(process.resourcesPath, __dirname, app.isPackaged);

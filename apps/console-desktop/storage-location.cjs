@@ -16,10 +16,10 @@ function validateLocation(appDir,dataHome){
  if(within(appDir,dataHome)||within(dataHome,appDir))throw Error('程序目录与数据目录必须分开，不能互相包含，以免卸载时删除数据。');
  noLinks(dataHome);for(const name of ['workspace','runtimes','desktop','dsh'])noLinks(path.join(dataHome,name));return path.resolve(dataHome);
 }
-function resolveStorageLocation({appDir,legacyHome,override}={}){
+function resolveStorageLocation({appDir,legacyHome,override,fallback:dataHomeFallback}={}){
  let values={};const file=path.join(appDir,'storage.ini');
  if(fs.existsSync(file)){const bytes=fs.readFileSync(file),text=bytes[0]===255&&bytes[1]===254?bytes.toString('utf16le'):bytes.toString('utf8');let active=false;for(const raw of text.replace(/^\uFEFF/,'').split(/\r?\n/)){const line=raw.trim();if(line.startsWith('[')){active=/^\[Storage\]$/i.test(line);continue;}if(!active)continue;const m=/^(dataHome|migrationSource)=(.*)$/i.exec(line);if(m)values[m[1].toLowerCase()==='datahome'?'dataHome':'migrationSource']=m[2].trim();}}
- const fallback=path.basename(appDir).toLowerCase()==='app'?path.join(path.dirname(appDir),'data'):appDir+'-data';
+ const fallback=dataHomeFallback|| (path.basename(appDir).toLowerCase()==='app'?path.join(path.dirname(appDir),'data'):appDir+'-data');
  const dataHome=validateLocation(appDir,override||values.dataHome||fallback);
  const migrationSource=override?'':Object.hasOwn(values,'migrationSource')?values.migrationSource:(existsConfig(legacyHome)&&!same(legacyHome,dataHome)?legacyHome:'');
  if(migrationSource&&(!path.isAbsolute(migrationSource)||/[\0\r\n]/.test(migrationSource)))throw Error('旧数据目录无效，请重新选择安装位置。');
@@ -35,7 +35,7 @@ function rebasePath(value,mappings){
 }
 const pathKey=/^(?:path|file|filename|filePath|sourcePath|targetPath|cachePath|imagePath|directory|root|projectRoot|project_root|cwd|python|node|dsh|dshDesktop|wechatExecutable|statePath|stateFile|dataHome|tokenFile|outgoingPath)$/i;
 function rebaseJson(value,mappings,key='',databaseBase=mappings[0][0]){
- if(key==='dbPath'&&typeof value==='string'&&value&&!path.isAbsolute(value)&&!/^(?:safe:|userdpapi:)/.test(value))return path.resolve(databaseBase,value);
+ if(key==='dbPath'&&typeof value==='string'&&value&&!path.isAbsolute(value)&&!path.win32.isAbsolute(value)&&!/^(?:safe:|userdpapi:)/.test(value))return path.resolve(databaseBase,value);
  if(typeof value==='string')return pathKey.test(key)?rebasePath(value,mappings):value;
  if(Array.isArray(value))return value.map(item=>rebaseJson(item,mappings,key,databaseBase));
  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,rebaseJson(v,mappings,k,databaseBase)]));

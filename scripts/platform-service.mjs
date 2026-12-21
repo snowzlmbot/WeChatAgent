@@ -942,6 +942,16 @@ export async function stopPlatformService(options = {}, runner = {}) {
   return { status: "stopped", stopped: true };
 }
 
+export async function restartPlatformService(options = {}, runner = {}) {
+  const stopped = await stopPlatformService({
+    stateDir: options.stateDir,
+    env: options.env,
+    stopTimeoutMs: options.stopTimeoutMs,
+  }, runner);
+  const started = await startPlatformService(options, runner);
+  return { ...started, restarted: stopped.stopped || started.status === "running" };
+}
+
 async function supervisorMain(options) {
   const runner = {};
   try {
@@ -992,7 +1002,7 @@ function parseArguments(argv) {
 }
 
 function printUsage() {
-  process.stdout.write("Usage: node scripts/platform-service.mjs <start|stop|status> [--config PATH] [--state-dir PATH] [--cli-root PATH] [--bridge-script PATH] [--bridge-config PATH]\n");
+  process.stdout.write("Usage: node scripts/platform-service.mjs <start|stop|restart|status> [--config PATH] [--state-dir PATH] [--cli-root PATH] [--bridge-script PATH] [--bridge-config PATH]\n");
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -1009,7 +1019,7 @@ async function main(argv = process.argv.slice(2)) {
     return;
   }
   const [command] = args.positional;
-  if (!["start", "stop", "status"].includes(command)) {
+  if (!["start", "stop", "restart", "status"].includes(command)) {
     printUsage();
     process.exitCode = command ? 2 : 0;
     return;
@@ -1028,6 +1038,8 @@ async function main(argv = process.argv.slice(2)) {
   }
   const result = command === "start"
     ? await startPlatformService(options)
+    : command === "restart"
+      ? await restartPlatformService(options)
     : command === "stop"
       ? await stopPlatformService(options)
       : await getPlatformServiceStatus(options);

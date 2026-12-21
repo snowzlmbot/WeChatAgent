@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import {
   getPlatformServiceStatus,
   normalizeServicePath,
+  restartPlatformService,
   startPlatformService,
   stopPlatformService,
 } from "./platform-service.mjs";
@@ -226,6 +227,34 @@ test("start, status and stop own wx and bridge children; token goes through stdi
   const output = await readFile(join(value.stateDir, "logs/agent-wechat.stdout.log"), "utf8");
   assert.doesNotMatch(output, new RegExp(TOKEN));
   assert.match(output, /\[REDACTED\]/);
+});
+
+test("restart stops the previously owned service before starting a fresh healthy instance", async (t) => {
+  const value = await fixture(t);
+  const options = {
+    config: value.config,
+    stateDir: value.stateDir,
+    cliRoot: join(value.root, "cli"),
+    bridgeRoot: value.bridgeRoot,
+    bridgeScriptPath: value.bridgeScriptPath,
+    bridgeConfigPath: value.bridgeConfigPath,
+    startupTimeoutMs: 1000,
+  };
+
+  const first = await startPlatformService(options, value.runner);
+  const previousChildren = value.children.map(child => child.pid);
+  const restarted = await restartPlatformService(options, value.runner);
+
+  assert.equal(first.healthy, true);
+  assert.equal(restarted.status, "running");
+  assert.equal(restarted.healthy, true);
+  assert.equal(restarted.restarted, true);
+  assert.equal(value.kills.length, 3);
+  assert.equal(value.spawnCalls.length, 4);
+  assert(previousChildren.every(pid => !value.processes.has(pid)));
+  const record = JSON.parse(await readFile(join(value.stateDir, "agent-wechat/service.json"), "utf8"));
+  assert.notEqual(record.children.agentWechat.pid, previousChildren[0]);
+  await stopPlatformService({ stateDir: value.stateDir }, value.runner);
 });
 
 test("stop refuses a recorded PID whose executable or command marker changed", async (t) => {

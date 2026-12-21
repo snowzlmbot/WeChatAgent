@@ -18,6 +18,23 @@ export function dshEnvironment(env = process.env) {
   return result;
 }
 
+export function dshDotEnvEnvironment(env = process.env, fsImpl = fs) {
+  const home = typeof env.HOME === 'string' && env.HOME ? env.HOME : '';
+  if (!home) return { ...env };
+  const file = path.join(home, '.dsh', '.env');
+  let text;
+  try { text = fsImpl.readFileSync(file, 'utf8'); } catch { return { ...env }; }
+  const result = { ...env };
+  for (const raw of text.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
+    if (!match) continue;
+    let value = match[2];
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    result[match[1]] = value;
+  }
+  return result;
+}
+
 function configuredPath(config) {
   const value = config?.runtime?.dshDesktop;
   return typeof value === 'string' && value.trim() ? value.trim() : '';
@@ -49,18 +66,16 @@ export function dshExecutable(config, { platform = process.platform, home = proc
 export function launchDsh({ config, platform = process.platform, env = process.env, spawnImpl = spawn } = {}) {
   const executable = dshExecutable(config, { platform, home: env.HOME });
   if (platform === 'win32') throw new Error('Use launch-dsh.ps1 on Windows');
-  const launchFile = platform === 'darwin' ? '/usr/bin/open' : executable;
-  const launchArgs = platform === 'darwin'
-    ? ['-a', path.dirname(path.dirname(path.dirname(executable)))]
-    : [];
+  const launchFile = executable;
+  const launchArgs = [];
   const child = spawnImpl(launchFile, launchArgs, {
     cwd: path.dirname(executable),
     detached: true,
     stdio: 'ignore',
-    env: dshEnvironment(env),
+    env: dshEnvironment(dshDotEnvEnvironment(env)),
   });
   child.unref();
-  return platform === 'darwin' ? launchArgs[1] : executable;
+  return executable;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

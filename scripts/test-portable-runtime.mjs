@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 const projectDirectory = path.resolve(process.argv[2] ?? '');
@@ -12,13 +13,22 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wechatagent-portable-runtime
 const workspace = path.join(home, 'workspace');
 fs.cpSync(projectDirectory, workspace, { recursive: true, dereference: false, filter: source => !fs.lstatSync(source).isSymbolicLink() });
 
+const port = await new Promise((resolve, reject) => {
+  const probe = net.createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const address = probe.address();
+    probe.close(error => error ? reject(error) : resolve(address.port));
+  });
+});
+
 let started = false;
 try {
   const configFile = path.join(workspace, 'config', 'wechatagent.json');
   const config = JSON.parse(fs.readFileSync(path.join(workspace, 'config', 'wechatagent.example.json'), 'utf8'));
   config.runtime.sender = 'agent-wechat';
   config.runtime.weflowMode = 'agent-wechat';
-  config.agentWechat = { baseUrl: 'http://127.0.0.1:6174', accountId: '', localDaemon: true };
+  config.agentWechat = { baseUrl: 'http://127.0.0.1:' + port, port, accountId: '', localDaemon: true };
   fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
   const project = await import(pathToFileURL(path.join(workspace, 'scripts', 'project-config.mjs')).href);
   project.prepare(workspace);
