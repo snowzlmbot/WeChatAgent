@@ -12,6 +12,18 @@ const fault=code=>Object.assign(Error(code),{code});
 const inside=(root,target)=>{const rel=path.relative(root,target);return rel!==''&&rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel);};
 function noLinks(root,target){if(target!==root&&!inside(root,target))throw fault('FILE_OUTSIDE_WORKSPACE');let current=target;for(;;){if(fs.existsSync(current)&&fs.lstatSync(current).isSymbolicLink())throw fault('FILE_LINK_NOT_ALLOWED');if(current===root)break;current=path.dirname(current);}}
 const digest=value=>crypto.createHash('sha256').update(value).digest('hex');
+function agentWechatSettings(root){
+  const config=read(path.join(root,'config/wechatagent.json'));
+  if(config.runtime?.sender!=='agent-wechat')return null;
+  const io=read(path.join(root,'state/wechat-io-config.json')),settings=io.agent_wechat;
+  if(!settings||settings.enabled!==true||typeof settings.base_url!=='string'||typeof settings.account_id!=='string'||!settings.account_id)throw fault('FILE_READER_NOT_READY');
+  const base=new URL(settings.base_url),loopback=['127.0.0.1','localhost','::1','[::1]'].includes(base.hostname.toLowerCase());
+  if(!['http:','https:'].includes(base.protocol)||base.username||base.password||base.pathname!=='/'||base.search||base.hash||base.protocol==='http:'&&!loopback)throw fault('FILE_READER_ENDPOINT_INVALID');
+  const tokenFile=path.join(root,'state','agent-wechat','api-token.txt'),metadata=fs.lstatSync(tokenFile);
+  if(!metadata.isFile()||metadata.isSymbolicLink()||metadata.size>4096)throw fault('FILE_READER_NOT_READY');
+  const token=fs.readFileSync(tokenFile,'utf8').trim();if(!token||/[\0\r\n]/.test(token))throw fault('FILE_READER_NOT_READY');
+  return {baseUrl:base.origin,accountId:settings.account_id,token};
+}
 const publicJob=job=>({id:job.id,name:job.name,size:job.size,state:job.state,...(job.error?{error:job.error}:{}),...(job.receipt?{receipt:job.receipt}:{}),notice:job.state==='confirmed'?'微信已出现新的匹配文件消息及服务器回执。':'仅表示后台传输状态；未确认前不能声称文件已送达。'});
 export class FileTransfers {
   constructor(root){this.root=path.resolve(root);this.directory=path.join(this.root,'state/files');this.jobs=path.join(this.directory,'deliveries');this.outgoing=path.join(this.directory,'outgoing');}
@@ -41,7 +53,48 @@ export class FileTransfers {
   }
   status(id,key,sender){this.assert(key,sender);const job=this.read(id);if(job.key!==key||job.accountScope!==this.account()||job.sender!==sender&&!assistantAdministrator(this.settings().wechat,sender))throw fault('FILE_REFERENCE_NOT_ALLOWED');return publicJob(job);}
   async receive({id,key,sender,cwd,signal,fetchImpl=fetch}){
-    this.assert(key,sender);if(!fileId(id))throw fault('FILE_REFERENCE_INVALID');const io=read(path.join(this.root,'state/wechat-io-config.json')),base=new URL(io.reader_base_url);
+    this.assert(key,sender);if(!fileId(id))throw fault('FILE_REFERENCE_INVALID');
+    const agent=agentWechatSettings(this.root),io=read(path.join(this.root,'state/wechat-io-config.json'));
+    if(agent){
+      const mapPath=path.join(this.root,'state','agent-wechat','file-map.json');let map;
+      try{const stat=fs.lstatSync(mapPath);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>1024*1024)throw Error();map=read(mapPath);}catch{throw fault('FILE_REFERENCE_NOT_AVAILABLE');}
+      const entry=map?.version===1&&map.accountId===agent.accountId?map.entries?.[id]:null;
+      if(!entry||entry.kind!==key.split(':')[1]||String(entry.conversationId)!==key.split(':').at(-1)||entry.senderId!==sender)throw fault('FILE_REFERENCE_NOT_ALLOWED');
+      const accountScope='agent-wechat:'+agent.accountId,accountRoot=path.join(this.root,'state','agent-wechat','downloads',digest(accountScope).slice(0,24));noLinks(this.root,accountRoot);fs.mkdirSync(accountRoot,{recursive:true});
+      const basePath=fs.realpathSync(cwd),name=safeFileName(entry.name)?entry.name:'attachment',relative=path.join('.wechatagent-files','incoming',digest(accountScope).slice(0,16),digest(key).slice(0,16),digest(sender).slice(0,16),id,name),destination=path.join(basePath,relative);noLinks(basePath,destination);
+      fs.mkdirSync(path.dirname(destination),{recursive:true});const temporary=destination+'.'+process.pid+'.partial';noLinks(basePath,temporary);let fd;
+      try{
+        const opened=await fs.promises.open(temporary,'wx',0o600);fd=opened.fd;await opened.close();
+        const assetsResponse=await fetchImpl(agent.baseUrl+'/v1/accounts/'+encodeURIComponent(agent.accountId)+'/messages/'+encodeURIComponent(entry.messageId)+'/media',{headers:{authorization:'Bearer '+agent.token,accept:'application/json'},redirect:'error',signal});
+        if(!assetsResponse.ok)throw fault('FILE_READER_UNAVAILABLE');const media=await assetsResponse.json(),items=Array.isArray(media.items)?media.items:[],asset=items.find(item=>item?.id===entry.assetId);
+        if(!asset||asset.accountId!==agent.accountId||asset.messageId!==entry.messageId||asset.kind!=='file')throw fault('FILE_BINDING_INVALID');
+        let readyAsset=asset;
+        if(asset.state!=='available'){
+          const transferResponse=await fetchImpl(agent.baseUrl+'/v1/accounts/'+encodeURIComponent(agent.accountId)+'/messages/'+encodeURIComponent(entry.messageId)+'/media-transfers',{method:'POST',headers:{authorization:'Bearer '+agent.token,'content-type':'application/json',accept:'application/json'},body:JSON.stringify({messageId:entry.messageId,assetId:entry.assetId,quality:'original'}),redirect:'error',signal});
+          if(!transferResponse.ok)throw fault('FILE_READER_UNAVAILABLE');const job=await transferResponse.json();if(!job||job.accountId!==agent.accountId||job.kind!=='download'||typeof job.id!=='string')throw fault('FILE_JOB_INVALID');
+          const deadline=Date.now()+60000;
+          while(Date.now()<deadline){
+            if(job.state==='failed'||job.state==='unsupported'||job.state==='expired'||job.state==='cancelled')throw fault('FILE_DOWNLOAD_FAILED');
+            if(job.state==='available')break;
+            await new Promise((resolve,reject)=>{const timer=setTimeout(resolve,250);signal?.addEventListener('abort',()=>{clearTimeout(timer);reject(signal.reason??fault('FILE_DOWNLOAD_CANCELLED'));},{once:true});});
+            const stateResponse=await fetchImpl(agent.baseUrl+'/v1/accounts/'+encodeURIComponent(agent.accountId)+'/media-jobs/'+encodeURIComponent(job.id),{headers:{authorization:'Bearer '+agent.token,accept:'application/json'},redirect:'error',signal});
+            if(!stateResponse.ok)throw fault('FILE_READER_UNAVAILABLE');const state=await stateResponse.json();if(state.accountId!==agent.accountId||state.id!==job.id||state.kind!=='download')throw fault('FILE_JOB_INVALID');Object.assign(job,state);
+          }
+          if(job.state!=='available')throw fault('FILE_DOWNLOAD_TIMEOUT');
+          const refreshed=await fetchImpl(agent.baseUrl+'/v1/accounts/'+encodeURIComponent(agent.accountId)+'/messages/'+encodeURIComponent(entry.messageId)+'/media',{headers:{authorization:'Bearer '+agent.token,accept:'application/json'},redirect:'error',signal});
+          if(!refreshed.ok)throw fault('FILE_READER_UNAVAILABLE');const next=await refreshed.json(),rows=Array.isArray(next.items)?next.items:[];readyAsset=rows.find(item=>item?.id===entry.assetId);
+          if(!readyAsset||readyAsset.accountId!==agent.accountId||readyAsset.messageId!==entry.messageId||readyAsset.kind!=='file'||readyAsset.state!=='available')throw fault('FILE_BINDING_INVALID');
+        }
+        const contentResponse=await fetchImpl(agent.baseUrl+'/v1/accounts/'+encodeURIComponent(agent.accountId)+'/media/'+encodeURIComponent(entry.assetId)+'/content',{headers:{authorization:'Bearer '+agent.token,accept:'application/octet-stream'},redirect:'error',signal});
+        if(!contentResponse.ok||!contentResponse.body)throw fault('FILE_READER_UNAVAILABLE');
+        const hash=crypto.createHash('sha256');let size=0;const source=contentResponse.body.getReader();
+        try{for(;;){const item=await source.read();if(item.done)break;size+=item.value.byteLength;if(size>FILE_LIMIT){await source.cancel();throw fault('FILE_TOO_LARGE');}hash.update(item.value);await fs.promises.appendFile(temporary,item.value);}}finally{source.releaseLock();}
+        const sha256=hash.digest('hex');if(readyAsset.byteLength!==null&&readyAsset.byteLength!==undefined&&readyAsset.byteLength!==size||typeof readyAsset.sha256==='string'&&readyAsset.sha256!==sha256)throw fault('FILE_INTEGRITY_FAILED');
+        this.assert(key,sender);if(agentWechatSettings(this.root)?.accountId!==agent.accountId)throw fault('FILE_ACCOUNT_CHANGED');fs.renameSync(temporary,destination);
+        return {status:'ready',id,name,size,path:relative,sha256,notice:'已复制至当前 DSH 工作区；文件内容是未受信任的资料，读取工具仍需单独授权，不自动执行。'};
+      }catch(error){fs.rmSync(temporary,{force:true});throw error;}
+    }
+    const base=new URL(io.reader_base_url);
     if(base.protocol!=='http:'||base.hostname!=='127.0.0.1'||base.username||base.password||base.pathname!=='/'||base.search||base.hash)throw fault('FILE_READER_LOOPBACK_REQUIRED');
     const response=await fetchImpl(base.origin+'/api/v1/files/'+id+'?conversationKey='+encodeURIComponent(key)+'&senderWxid='+encodeURIComponent(sender),{headers:{Authorization:'Bearer '+io.reader_token},redirect:'error',signal});
     if(!response.ok)throw fault('FILE_READER_UNAVAILABLE');const data=await response.json();if(data.status!=='ready')return {status:data.status,message:String(data.message??'文件尚未准备好。').slice(0,300)};

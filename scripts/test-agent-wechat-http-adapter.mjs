@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AgentWechatHttpAdapter,
+  agentWechatFileId,
   agentWechatImageId,
   onebotId,
 } from '../components/qq-bridge/src/adapters/wechat/agent-wechat-http-adapter.js';
@@ -196,6 +197,53 @@ test('SSE maps direct and group text plus image references; outgoing events are 
     assert.equal(imageMap.accountId, 'account-1');
     assert.deepEqual(imageMap.entries[agentWechatImageId('account-1', 'photo-1')], {
       messageId: 'photo-1', threadId: 'group-1', kind: 'group', conversationId: String(onebotId('group-1')),
+    });
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('incoming file message exposes a stable account-bound attachment reference', async t => {
+  const requests = [];
+  const f = await fixture(t, async (request, response) => {
+    requests.push(recordRequest(request));
+    if (request.headers.authorization !== 'Bearer ' + token) return json(response, 401, {});
+    if (request.url === '/v1/accounts/account-1/events/stream?newest=true') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sse('1', 'message.committed', { direction: 'incoming', messageId: 'file-message-1', threadId: 'group-1' }));
+      return;
+    }
+    if (request.url === '/v1/accounts/account-1/messages/file-message-1') return json(response, 200, {
+      id: 'file-message-1', accountId: 'account-1', threadId: 'group-1', senderId: 'wxid-sender',
+      type: 49, appMessageType: 6, direction: 'incoming', body: 'report.csv',
+    });
+    if (request.url === '/v1/accounts/account-1/threads/group-1') return json(response, 200, {
+      id: 'group-1', accountId: 'account-1', kind: 'group', displayName: 'Fixture Group',
+      lastMessage: { id: 'file-message-1', senderId: 'wxid-sender', senderName: 'Sender Display' },
+    });
+    if (request.url === '/v1/accounts/account-1/messages/file-message-1/media') return json(response, 200, {
+      items: [{ id: 'asset-file-1', accountId: 'account-1', messageId: 'file-message-1', kind: 'file', state: 'pending',
+        filename: 'report.csv', advertisedByteLength: 8192 }],
+    });
+    return json(response, 404, {});
+  });
+  const stateFile = temporaryStateFile(t);
+  const adapter = f.adapter({ stateFile });
+  const messages = [];
+  adapter.onMessage(message => messages.push(message));
+  await adapter.start();
+  try {
+    await waitFor(() => messages.length === 1);
+    const message = messages[0];
+    assert.equal(message.message_type, 'file');
+    assert.deepEqual(message.files, [{
+      id: agentWechatFileId('account-1', 'file-message-1', 'asset-file-1'), name: 'report.csv', size: 8192,
+    }]);
+    const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(stateFile), 'file-map.json'), 'utf8'));
+    assert.equal(saved.accountId, 'account-1');
+    assert.deepEqual(saved.entries[message.files[0].id], {
+      messageId: 'file-message-1', assetId: 'asset-file-1', threadId: 'group-1', kind: 'group',
+      conversationId: String(onebotId('group-1')), senderId: 'wxid-sender', name: 'report.csv', size: 8192,
     });
   } finally {
     await adapter.stop();

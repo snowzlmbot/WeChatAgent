@@ -19,6 +19,10 @@ export function agentWechatImageId(accountId, messageId) {
   return crypto.createHash('sha256').update('agent-wechat-image\0' + accountId + '\0' + messageId).digest('hex');
 }
 
+export function agentWechatFileId(accountId, messageId, assetId) {
+  return crypto.createHash('sha256').update('agent-wechat-file\0' + accountId + '\0' + messageId + '\0' + assetId).digest('hex');
+}
+
 function requiredString(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(name + ' is required');
   return value.trim();
@@ -114,11 +118,16 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
     this.imageMapFile = config.imageMapFile === undefined || config.imageMapFile === null
       ? (this.stateFile ? path.join(path.dirname(this.stateFile), 'image-map.json') : null)
       : path.resolve(requiredString(config.imageMapFile, 'imageMapFile'));
+    this.fileMapFile = config.fileMapFile === undefined || config.fileMapFile === null
+      ? (this.stateFile ? path.join(path.dirname(this.stateFile), 'file-map.json') : null)
+      : path.resolve(requiredString(config.fileMapFile, 'fileMapFile'));
     this.threadIdToNumericId = new Map();
     this.numericIdToThreadId = new Map();
     this.imageMap = new Map();
+    this.fileMap = new Map();
     this.#loadThreadMappings();
     this.#loadImageMappings();
+    this.#loadFileMappings();
     if (this.cursor === null && configuredCursor !== null) {
       this.cursor = configuredCursor;
       this.#saveThreadMappings({
@@ -259,6 +268,64 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
       throw error;
     }
     return imageId;
+  }
+
+  #loadFileMappings() {
+    if (!this.fileMapFile) return;
+    let state;
+    try {
+      const metadata = fs.lstatSync(this.fileMapFile);
+      if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > MAX_RESPONSE_BYTES) throw new Error('Agent WeChat file mapping state exceeds the size limit');
+      state = JSON.parse(fs.readFileSync(this.fileMapFile, 'utf8').replace(/^\uFEFF/, ''));
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw new Error('Agent WeChat file mapping state is invalid', { cause: error });
+    }
+    if (!isRecord(state) || state.version !== 1 || state.accountId !== this.accountId || !isRecord(state.entries) || Object.keys(state.entries).length > 4096) {
+      throw new Error('Agent WeChat file mapping state is invalid');
+    }
+    for (const [fileId, entry] of Object.entries(state.entries)) {
+      if (!/^[a-f0-9]{64}$/.test(fileId) || !isRecord(entry) || typeof entry.messageId !== 'string' || !entry.messageId
+        || typeof entry.assetId !== 'string' || !entry.assetId || typeof entry.threadId !== 'string' || !entry.threadId
+        || !['private', 'group'].includes(entry.kind) || !/^[1-9]\d{0,9}$/.test(String(entry.conversationId))
+        || typeof entry.senderId !== 'string' || !entry.senderId || fileId !== agentWechatFileId(this.accountId, entry.messageId, entry.assetId)) {
+        throw new Error('Agent WeChat file mapping state is invalid');
+      }
+      this.fileMap.set(fileId, {
+        messageId: entry.messageId, assetId: entry.assetId, threadId: entry.threadId,
+        kind: entry.kind, conversationId: String(entry.conversationId), senderId: entry.senderId,
+        name: typeof entry.name === 'string' ? entry.name : 'attachment', size: Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : 0,
+      });
+    }
+  }
+
+  #rememberFile(messageId, asset, threadId, kind, conversationId, senderId) {
+    if (!this.fileMapFile) throw new Error('Agent WeChat file mapping storage is not configured');
+    const fileId = agentWechatFileId(this.accountId, messageId, asset.id);
+    const name = typeof asset.filename === 'string' && asset.filename.length <= 180 && !/[\\/:*?"<>|\0\u0001-\u001f\u007f]/.test(asset.filename)
+      ? asset.filename : 'attachment';
+    const size = Number.isSafeInteger(asset.byteLength) && asset.byteLength >= 0
+      ? asset.byteLength
+      : Number.isSafeInteger(asset.advertisedByteLength) && asset.advertisedByteLength >= 0 ? asset.advertisedByteLength : 0;
+    this.fileMap.delete(fileId);
+    this.fileMap.set(fileId, { messageId, assetId: asset.id, threadId, kind, conversationId: String(conversationId), senderId, name, size });
+    let state;
+    while (this.fileMap.size > 0) {
+      state = JSON.stringify({ version: 1, accountId: this.accountId, entries: Object.fromEntries(this.fileMap) });
+      if (this.fileMap.size <= 4096 && Buffer.byteLength(state, 'utf8') <= MAX_RESPONSE_BYTES) break;
+      this.fileMap.delete(this.fileMap.keys().next().value);
+    }
+    if (typeof state !== 'string' || Buffer.byteLength(state, 'utf8') > MAX_RESPONSE_BYTES) throw new RangeError('Agent WeChat file mapping state exceeds the size limit');
+    fs.mkdirSync(path.dirname(this.fileMapFile), { recursive: true });
+    const temporary = this.fileMapFile + '.' + process.pid + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temporary, state, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      fs.renameSync(temporary, this.fileMapFile);
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch {}
+      throw error;
+    }
+    return { id: fileId, name, size };
   }
 
   #mappingCandidate(threadIds) {
@@ -540,8 +607,9 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
     const message = await this.#requestJson(accountPath + '/messages/' + encodeURIComponent(data.messageId));
     if (!isRecord(message) || message.id !== data.messageId || message.accountId !== this.accountId) return;
     const imageMessage = message.type === 3 || message.type === 47;
+    const fileMessage = message.type === 49 && message.appMessageType === 6;
     if (message.threadId !== data.threadId || message.direction !== 'incoming'
-      || (!imageMessage && message.type !== 1)
+      || (!imageMessage && !fileMessage && message.type !== 1)
       || (message.type === 1 && typeof message.body !== 'string')) return;
     if (typeof message.senderId !== 'string' || !message.senderId) return;
 
@@ -576,6 +644,19 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
         media_id: imageId,
         ...(message.type === 47 ? { media_kind: 'sticker' } : {}),
       } });
+    }
+    if (fileMessage) {
+      try {
+        const assetsResponse = await this.#requestJson(accountPath + '/messages/' + encodeURIComponent(message.id) + '/media');
+        const assets = Array.isArray(assetsResponse?.items) ? assetsResponse.items : [];
+        const asset = assets.find(item => isRecord(item) && typeof item.id === 'string' && item.kind === 'file');
+        if (asset) {
+          const file = this.#rememberFile(message.id, asset, message.threadId, kind, numericConversationId, message.senderId);
+          segments.push({ type: 'file', data: { id: file.id, name: file.name, size: file.size } });
+        }
+      } catch (error) {
+        this.#reportError(new Error('Agent WeChat file metadata is unavailable', { cause: error }));
+      }
     }
     if (!segments.length) return;
     const event = {
