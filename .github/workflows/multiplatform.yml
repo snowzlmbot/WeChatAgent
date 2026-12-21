@@ -62,7 +62,7 @@ jobs:
           PROJECT=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/project/deployment.json' -print -quit)
           CLI=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/agent-wechat-cli/scripts/native-runtime.mjs' -print -quit)
           node scripts/test-portable-runtime.mjs "$(dirname "$PROJECT")" "$(dirname "$(dirname "$CLI")")"
-          xvfb-run -a node scripts/test-portable-desktop.mjs "$RUNNER_TEMP/squashfs-root/AppRun" "$RUNNER_TEMP/wechatagent-desktop-data" --no-sandbox
+          APPDIR="$RUNNER_TEMP/squashfs-root" xvfb-run -a node scripts/test-portable-desktop.mjs "$RUNNER_TEMP/squashfs-root/AppRun" "$RUNNER_TEMP/wechatagent-desktop-data" --no-sandbox
       - name: Extract Windows ZIP and run service runtime smoke
         if: matrix.kind == 'windows'
         shell: pwsh
