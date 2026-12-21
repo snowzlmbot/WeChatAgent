@@ -944,7 +944,12 @@ async function supervisorMain(options) {
     await handle.shutdown();
   } catch (error) {
     const logsDir = join(resolve(options.stateDir ?? join(process.cwd(), "state")), "logs");
-    const message = String(error?.message ?? "platform-service supervisor failed").replace(/[\r\n]+/g, " ").slice(0, 4000);
+    let message = String(error?.message ?? "platform-service supervisor failed").replace(/[\r\n]+/g, " ").slice(0, 2000);
+    for (const name of ["agent-wechat.stderr.log", "agent-wechat.stdout.log"]) {
+      const tail = await readFile(join(logsDir, name), "utf8").catch(() => "");
+      if (tail.trim()) message += "\n" + name + ":\n" + tail.slice(-3000);
+    }
+    message = message.slice(0, 8000);
     try { await mkdir(logsDir, { recursive: true }); await writeFile(join(logsDir, "agent-wechat-supervisor-startup.log"), message + "\n", { mode: 0o600 }); } catch {}
     throw error;
   }
