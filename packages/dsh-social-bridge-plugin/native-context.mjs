@@ -1053,7 +1053,9 @@ export function apply(ctx, config={}) {
   });
   server.on('error',error=>log.warn('local RPC server error:',error.message));
   // Warm discovery at plugin startup, before the first ordinary chat needs it.
-  if(!internalGroupChat)extensions().then(async extension=>{if(extension){await extension.runtime.sync();extension.runtime.start();}}).catch(error=>log.warn('extension preload failed:',error.message));
+  // Optional extension discovery can perform synchronous package/file work in
+  // the host process. Do not let it delay or starve the core health/RPC server;
+  // voice, plugin-action and catalog endpoints already load it lazily.
   if(!internalGroupChat)server.listen(port,host,()=>log.info(`Native-session WeChat plugin listening on ${host}:${port}`));
   let closing;const dispose=()=>closing??=(async()=>{presetStopped=true;await groupChatRuntime?.dispose();thinkingFeedback.close();assistantControl.dispose();assistantTasks.close();disposeToolOrigins();bundledDispose?.();for(const dispose of memeBindings.values())dispose();for(const binding of dshBindings.values())binding.dispose();for(const binding of fileBindings.values())binding.dispose();
     for(const sid of fixedPrefixBindings.keys())disposeFixedPrefix(sid);
