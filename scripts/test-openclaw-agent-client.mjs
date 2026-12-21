@@ -26,13 +26,13 @@ test('OpenClaw agent model probe and chat turn use bearer auth and a stable conv
   });
   const client = new OpenClawAgentClient({ baseUrl, token: 'fixture-openclaw-token-1234567890', agentId: 'researcher' });
   assert.deepEqual(await client.connectionHealth(), { ready: true, instanceId: client.instanceId, provider: 'openclaw', agentId: 'researcher' });
-  const output = await client.followup('wechat:private:123', 'reply in the project format');
+  const output = await client.followup('wechat:private:123', 'reply in the project format\nwith a second line');
   assert.equal(output, 'RESPOND: hello from OpenClaw');
   assert.equal(requests[0].auth, 'Bearer fixture-openclaw-token-1234567890');
   assert.equal(requests[1].url, '/v1/chat/completions');
   assert.equal(requests[1].body.model, 'openclaw/researcher');
   assert.equal(requests[1].body.user, 'wechatagent:wechat:private:123');
-  assert.equal(requests[1].body.messages[0].content, 'reply in the project format');
+  assert.equal(requests[1].body.messages[0].content, 'reply in the project format\nwith a second line');
   assert.equal(await client.modelSearchReady(), false);
 });
 

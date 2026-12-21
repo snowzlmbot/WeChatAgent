@@ -3,8 +3,9 @@ import crypto from 'node:crypto';
 const MAX_REPLY_BYTES = 2 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 512 * 1024;
 
-function boundedText(value, name, limit) {
-  if (typeof value !== 'string' || !value.trim() || value.length > limit || /[\0\r\n]/.test(value)) {
+function boundedText(value, name, limit, { allowNewlines = false } = {}) {
+  const invalid = typeof value === 'string' && (allowNewlines ? /\0/.test(value) : /[\0\r\n]/.test(value));
+  if (typeof value !== 'string' || !value.trim() || value.length > limit || invalid) {
     throw new TypeError(name + ' is invalid');
   }
   return value.trim();
@@ -90,7 +91,7 @@ export class OpenClawAgentClient {
 
   async followup(conversationKey, message, metadata = {}) {
     const key = boundedText(conversationKey, 'conversationKey', 300);
-    const prompt = boundedText(message, 'message', 120000);
+    const prompt = boundedText(message, 'message', 120000, { allowNewlines: true });
     const body = {
       model: this.model,
       user: 'wechatagent:' + key,
