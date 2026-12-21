@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { projectRoot } from './project-config.mjs';
+import { ensureNativeRuntime } from './native-runtime-recovery.mjs';
 
 const require = createRequire(import.meta.url);
 const { build, Platform, Arch } = require('electron-builder');
@@ -115,8 +116,7 @@ export async function buildPortableDesktop(root) {
   const cliPackageDirectory = path.join(root, 'node_modules/@agent-wechat/cli');
   if (!fs.existsSync(path.join(cliPackageDirectory, 'scripts/native-runtime.mjs'))) throw new Error('Install the official @agent-wechat/cli package before packaging.');
   const nativeRuntime = await import(pathToFileURL(path.join(cliPackageDirectory, 'scripts/native-runtime.mjs')).href);
-  try { await nativeRuntime.resolveNative({ root: cliPackageDirectory }); }
-  catch { await nativeRuntime.installNative({ root: cliPackageDirectory }); }
+  await ensureNativeRuntime(nativeRuntime, { root: cliPackageDirectory });
   const appResources = appDirectory;
   fs.rmSync(appDirectory, { recursive: true, force: true });
   fs.mkdirSync(appResources, { recursive: true });
