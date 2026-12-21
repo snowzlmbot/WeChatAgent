@@ -24,7 +24,7 @@ function secureWindowsAcl(file, directory) {
     directory ? '$acl = New-Object System.Security.AccessControl.DirectorySecurity' : '$acl = New-Object System.Security.AccessControl.FileSecurity',
     '$acl.SetAccessRuleProtection($true, $false)',
     '$acl.SetOwner($sid)',
-    'foreach ($value in @($sid.Value, "S-1-5-18", "S-1-5-32-544")) {',
+    'foreach ($value in @($sid.Value, "S-1-5-18")) {',
     '  $identity = New-Object System.Security.Principal.SecurityIdentifier($value)',
     directory
       ? '  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")'

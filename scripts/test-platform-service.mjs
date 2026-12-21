@@ -308,7 +308,6 @@ test("Windows token files use a current-user ACL check instead of POSIX mode bit
       rules: [
         { sid: "S-1-5-21-current", type: "Allow" },
         { sid: "S-1-5-18", type: "Allow" },
-        { sid: "S-1-5-32-544", type: "Allow" },
       ],
     };
   };
@@ -338,7 +337,7 @@ test("a token ACL shared with another account is rejected before either service 
     current: "S-1-5-21-current",
     rules: [
       { sid: "S-1-5-21-current", type: "Allow" },
-      { sid: "S-1-5-32-545", type: "Allow" },
+      { sid: "S-1-5-32-544", type: "Allow" },
     ],
   });
   const options = {

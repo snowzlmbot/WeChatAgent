@@ -77,7 +77,7 @@ async function setWindowsPrivateAcl(path, directory, env = process.env) {
     directory ? '$acl = New-Object System.Security.AccessControl.DirectorySecurity' : '$acl = New-Object System.Security.AccessControl.FileSecurity',
     '$acl.SetAccessRuleProtection($true, $false)',
     '$acl.SetOwner($sid)',
-    'foreach ($value in @($sid.Value, "S-1-5-18", "S-1-5-32-544")) {',
+    'foreach ($value in @($sid.Value, "S-1-5-18")) {',
     '  $identity = New-Object System.Security.Principal.SecurityIdentifier($value)',
     directory
       ? '  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")'
@@ -133,7 +133,7 @@ async function verifyPrivateTokenFile(path, { platform = process.platform, env =
         });
         try { return JSON.parse(stdout); } catch { throw new Error('Could not verify the Windows token file ACL'); }
       })();
-  const allowed = new Set([acl?.current, 'S-1-5-18', 'S-1-5-32-544']);
+  const allowed = new Set([acl?.current, 'S-1-5-18']);
   if (typeof acl?.current !== 'string' || acl.owner !== acl.current || !Array.isArray(acl.rules)
     || acl.rules.some(rule => rule.type === 'Allow' && !allowed.has(rule.sid))) {
     throw new Error('Token file ACL is not private to the current Windows account');
