@@ -133,6 +133,7 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
     this.imageMap = new Map();
     this.fileMap = new Map();
     this.voiceMap = new Map();
+    this.voiceSender = config.voiceSender ?? null;
     this.#loadThreadMappings();
     this.#loadImageMappings();
     this.#loadFileMappings();
@@ -157,6 +158,28 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
 
   #accountPath() {
     return '/v1/accounts/' + encodeURIComponent(this.accountId);
+  }
+
+  setVoiceSender(sender) {
+    if (!sender || typeof sender.canSend !== 'function' || typeof sender.send !== 'function') throw new TypeError('voiceSender must expose canSend and send');
+    this.voiceSender = sender;
+  }
+
+  threadIdFor(kind, target) {
+    if (!['private', 'group'].includes(kind)) return null;
+    const numericTarget = String(target ?? '');
+    return /^[1-9]\d{0,9}$/.test(numericTarget) && Number(numericTarget) <= MAX_ONEBOT_ID
+      ? this.numericIdToThreadId.get(numericTarget) ?? null
+      : null;
+  }
+
+  voiceCapability({ kind, target } = {}) {
+    return Promise.resolve({ voice: this.voiceSender?.canSend({ kind, target }) === true });
+  }
+
+  async sendVoiceText({ kind, target, text, deliveryId, signal } = {}) {
+    if (!this.voiceSender) return { status: 'rejected', fallback: true, error: 'VOICE_SEND_UNAVAILABLE' };
+    return this.voiceSender.send({ kind, target, text, deliveryId, signal });
   }
 
   #url(path) {

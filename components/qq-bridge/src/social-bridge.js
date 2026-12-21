@@ -9,6 +9,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { WechatOneBotAdapter } from './adapters/wechat/wechat-onebot-adapter.js';
 import { AgentWechatHttpAdapter } from './adapters/wechat/agent-wechat-http-adapter.js';
+import { AgentWechatVoiceSender } from './adapters/wechat/agent-wechat-voice-sender.js';
 import { MessageBuffer } from './core/message-buffer.js';
 import {DshConnectionGuard} from './core/dsh-connection.js';
 import { SocialEngine,assistantChatRequest } from './core/social-engine.js';
@@ -72,6 +73,20 @@ const adapter = wechat.adapter === 'agent-wechat'
     }, log)
   : new WechatOneBotAdapter({ server: { host: '127.0.0.1', ...(wechat.onebot?.server ?? {}),
       token: process.env.SOCIAL_ONEBOT_TOKEN ?? '' } }, log);
+if (wechat.adapter === 'agent-wechat') {
+  adapter.setVoiceSender(new AgentWechatVoiceSender({
+    adapter,
+    root: historyRoot,
+    accountScopeFor: () => activeReaderAccount(historyRoot).id,
+  }));
+}
+if (wechat.adapter === 'agent-wechat') {
+  adapter.setVoiceSender(new AgentWechatVoiceSender({
+    adapter,
+    root: historyRoot,
+    accountScopeFor: () => activeReaderAccount(historyRoot).id,
+  }));
+}
 let statusServer = null;
 const personaFor = (key) => socialPersona(config, key, (roleName) => {
   if (!/^[^\\/\0.][^\\/\0]{0,60}$/.test(roleName) || roleName.includes('..')) throw new Error('invalid role name');
