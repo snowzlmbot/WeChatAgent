@@ -141,8 +141,18 @@ export function prepare(root = projectRoot) {
   const roleText = name => roleTexts.get(name);
   if(config.runtime.sender==='agent-wechat')fs.mkdirSync(path.join(state,'agent-wechat'),{recursive:true});
   if(config.agent.provider==='openclaw')fs.mkdirSync(path.join(state,'openclaw'),{recursive:true});
+  const agentConfig = {
+    provider: config.agent.provider,
+    ...(config.agent.provider === 'openclaw' ? {
+      openclaw: {
+        ...config.agent.openclaw,
+        tokenFile: path.join(state, 'openclaw/gateway-token.txt'),
+      },
+    } : {}),
+  };
   write(path.join(state, 'bridge-config.json'), {
     project_root:root,
+    agent: agentConfig,
     platforms: { wechat: { enabled: true, adapter: config.runtime.sender==='agent-wechat'?'agent-wechat':'wechat-onebot', ...(config.runtime.sender==='agent-wechat'?{agentWechat:{...config.agentWechat,tokenFile:path.join(state,'agent-wechat/api-token.txt'),stateFile:path.join(state,'agent-wechat/thread-map.json'),imageMapFile:path.join(state,'agent-wechat/image-map.json'),fileMapFile:path.join(state,'agent-wechat/file-map.json'),voiceMapFile:path.join(state,'agent-wechat/voice-map.json')}}:{onebot:{server:{host:'127.0.0.1',port:config.ports.onebot,path:'/ws',timeoutMs:45000}}}), ...config.wechat } },
     dsh_plugin: { url: `http://127.0.0.1:${config.ports.dshPlugin}`, timeoutMs: 190000 },
     sticker_policy_file: configFile,
