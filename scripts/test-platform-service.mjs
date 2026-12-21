@@ -7,11 +7,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   getPlatformServiceStatus,
+  normalizeServicePath,
   startPlatformService,
   stopPlatformService,
 } from "./platform-service.mjs";
 
 const TOKEN = "fixture-platform-token-0123456789abcdef";
+
+test("Windows service data-path ownership ignores drive case and the extended-path prefix", () => {
+  const expected = normalizeServicePath("C:\\Users\\Runner\\WeChatAgent\\state\\agent-wechat\\hub", "win32");
+  assert.equal(normalizeServicePath("c:\\users\\runner\\wechatagent\\state\\agent-wechat\\hub", "win32"), expected);
+  assert.equal(normalizeServicePath("\\\\?\\C:\\Users\\Runner\\WeChatAgent\\state\\agent-wechat\\hub", "win32"), expected);
+  assert.equal(normalizeServicePath("\\\\?\\UNC\\host\\share\\hub", "win32"), "\\\\host\\share\\hub");
+});
 
 class FakeChild extends EventEmitter {
   constructor(pid, { spawnError = null, emitSpawn = true, hasStdin = true, ignoreTerm = false } = {}) {

@@ -17,7 +17,7 @@ import {
 import { constants } from "node:fs";
 import { once } from "node:events";
 import { promisify } from "node:util";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { windowsPowerShellEnvironment } from "./console-process.mjs";
 
@@ -33,6 +33,15 @@ function assertPlatform(platform = process.platform) { if (!supportedPlatforms.h
 
 function isPathInside(parent, candidate) {
   const path = relative(parent, candidate); return path === "" || (!path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path));
+}
+
+export function normalizeServicePath(value, platform = process.platform) {
+  if (typeof value !== "string" || !value) return "";
+  if (platform !== "win32") return resolve(value);
+  let normalized = win32Path.resolve(value).replace(/\//g, "\\");
+  if (/^\\\\\?\\UNC\\/i.test(normalized)) normalized = "\\\\" + normalized.slice(8);
+  else if (normalized.startsWith("\\\\?\\")) normalized = normalized.slice(4);
+  return normalized.replace(/\\+$/, "").toLowerCase();
 }
 
 function tokenValue(value) {
@@ -586,8 +595,12 @@ async function verifyHub(context, childEntry, runner) {
   if (!status || status.version?.backend !== "native" || typeof status.serverId !== "string") {
     throw new Error("The configured endpoint is not a healthy native agent-wechat hub");
   }
-  if (context.localDaemon && (status.pid !== childEntry?.pid || resolve(status.dataDir ?? "") !== context.hubDataDir)) {
-    throw new Error("The local listener does not belong to the started wx process");
+  if (context.localDaemon && status.pid !== childEntry?.pid) {
+    throw new Error("The local listener PID " + String(status.pid ?? "unknown") + " does not match the started wx PID " + String(childEntry?.pid ?? "unknown"));
+  }
+  if (context.localDaemon && normalizeServicePath(status.dataDir, runner.platform ?? process.platform)
+    !== normalizeServicePath(context.hubDataDir, runner.platform ?? process.platform)) {
+    throw new Error("The local listener data directory does not match the owned wx data directory");
   }
   return status;
 }
@@ -902,7 +915,9 @@ export async function getPlatformServiceStatus(options = {}, runner = {}) {
       supervisorAlive &&
       wxAlive &&
       bridgeAlive;
-    if (localDaemon && healthy && (hubStatus.pid !== record.children.agentWechat.pid || resolve(hubStatus.dataDir ?? "") !== join(dataDir, "hub"))) {
+    if (localDaemon && healthy && (hubStatus.pid !== record.children.agentWechat.pid
+      || normalizeServicePath(hubStatus.dataDir, runner.platform ?? process.platform)
+        !== normalizeServicePath(join(dataDir, "hub"), runner.platform ?? process.platform))) {
       throw new Error("The local listener no longer matches the recorded wx owner");
     }
     return { status: healthy ? "running" : "degraded", healthy, phase: record.phase, pid: record.supervisor.pid, serverId: hubStatus?.serverId ?? record.serverId, baseUrl };
