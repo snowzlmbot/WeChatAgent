@@ -154,12 +154,12 @@ export async function buildPortableDesktop(root) {
   const target = process.platform === 'darwin' ? 'zip' : process.platform === 'linux' ? 'AppImage' : 'zip';
   await build({
     targets: platform.createTarget(target, arch),
+    publish: 'never',
     config: {
       appId: 'local.wechatagent.desktop',
       productName: 'WeChatAgent',
       artifactName: 'WeChatAgent-' + version + '-' + process.arch + '.${ext}',
       directories: { app: appDirectory, output: path.join(root, 'release', 'portable') },
-      electronDist: path.join(root, 'node_modules/electron/dist'),
       electronVersion: JSON.parse(fs.readFileSync(path.join(root, 'node_modules/electron/package.json'), 'utf8')).version,
       asar: true,
       npmRebuild: false,
@@ -196,7 +196,6 @@ export async function buildPortableDesktop(root) {
         : process.platform === 'linux' ? { linux: { category: 'Utility', executableName: 'wechatagent', icon: path.join(appResources, 'icon.png'), target: ['AppImage'] } }
           : { win: { target: ['zip'], signAndEditExecutable: false, icon: path.join(appResources, 'icon.ico') } }),
       compression: 'normal',
-      publish: null,
     },
   });
   console.log(`Portable desktop built in release/portable for ${process.platform}-${process.arch}.`);

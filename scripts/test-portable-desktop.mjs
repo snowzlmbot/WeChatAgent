@@ -84,14 +84,16 @@ try {
         if (target) {
           const page = await inspectTarget(target);
           try { pageState = JSON.parse(page); } catch { pageState = null; }
-          const consoleReady = /允许的聊天|连接 DSH|Agent WeChat|设置/.test(pageState?.body ?? '');
-          if (pageState?.ready === 'complete' && pageState.body.length >= 40 && /WeChatAgent/i.test(pageState.title + '\n' + pageState.body) && consoleReady) break;
+          const consoleReady = pageState?.body.length > 500 && !pageState.body.includes('正在连接本机控制台…')
+            && /微信助手的运行情况|Agent WeChat daemon|请选择聊天/.test(pageState.body);
+          if (pageState?.ready === 'complete' && /WeChatAgent/i.test(pageState.title + '\n' + pageState.body) && consoleReady) break;
         }
       }
     } catch {}
     await new Promise(resolve => setTimeout(resolve, 250));
   }
-  if (!pageState || pageState.ready !== 'complete' || pageState.body.length < 40 || !/WeChatAgent/i.test(pageState.title + '\n' + pageState.body) || !/允许的聊天|连接 DSH|Agent WeChat|设置/.test(pageState.body)) {
+  if (!pageState || pageState.ready !== 'complete' || pageState.body.length <= 500 || pageState.body.includes('正在连接本机控制台…')
+    || !/WeChatAgent/i.test(pageState.title + '\n' + pageState.body) || !/微信助手的运行情况|Agent WeChat daemon|请选择聊天/.test(pageState.body)) {
     throw new Error('Packaged Electron UI did not render the WeChatAgent console: ' + JSON.stringify({ pageState, targets: lastTargets }) + '\n' + output);
   }
   console.log('Packaged Electron console startup passed: ' + JSON.stringify({ title: pageState.title, ready: pageState.ready, bodyCharacters: pageState.body.length, visibleText: pageState.body.slice(0, 220) }));
