@@ -28,7 +28,7 @@ const publicJob=job=>({id:job.id,name:job.name,size:job.size,state:job.state,...
 export class FileTransfers {
   constructor(root){this.root=path.resolve(root);this.directory=path.join(this.root,'state/files');this.jobs=path.join(this.directory,'deliveries');this.outgoing=path.join(this.directory,'outgoing');}
   settings(){return read(path.join(this.root,'config/wechatagent.json'));}
-  account(){const file=path.join(this.root,'state/weflow/active-account.json'),value=fs.existsSync(file)?read(file):{};if([value.id,value.legacyId].some(id=>id&&!fileId(id)))throw fault('FILE_ACCOUNT_INVALID');return value.id||value.legacyId||'legacy';}
+  account(){const config=this.settings();if(config.runtime?.sender==='agent-wechat')return 'agent-wechat:'+String(config.agentWechat?.accountId??'').trim();const file=path.join(this.root,'state/weflow/active-account.json'),value=fs.existsSync(file)?read(file):{};if([value.id,value.legacyId].some(id=>id&&!fileId(id)))throw fault('FILE_ACCOUNT_INVALID');return value.id||value.legacyId||'legacy';}
   allowed(key,sender){try{return filesAllowed(this.settings().wechat,key,sender);}catch{return false;}}
   assert(key,sender){if(!this.allowed(key,sender))throw fault('FILE_TRANSFER_NOT_ALLOWED');}
   read(id){if(!fileId(id))throw fault('FILE_REFERENCE_INVALID');const file=path.join(this.jobs,id+'.json');noLinks(this.root,file);if(fs.statSync(file).size>16384)throw fault('FILE_JOB_INVALID');const job=read(file);if(job.version!==1||job.id!==id||!safeFileName(job.name)||!Number.isSafeInteger(job.size)||job.size<0||job.size>FILE_LIMIT||!fileId(job.sha256)||!/^[a-f0-9]{32}$/.test(job.md5??'')||!['queued','submitting','submitted','confirmed','failed','unconfirmed','cancelled','expired'].includes(job.state)||!Number.isSafeInteger(job.createdAt)||!Number.isSafeInteger(job.deadlineAt)||job.deadlineAt-job.createdAt>600000||job.deadlineAt<job.createdAt)throw fault('FILE_JOB_INVALID');return job;}
@@ -50,6 +50,54 @@ export class FileTransfers {
       this.assert(key,sender);if(this.account()!==accountScope)throw fault('FILE_ACCOUNT_CHANGED');
       fs.renameSync(temporary,destination);const now=Date.now(),job={version:1,id,key,sender,accountScope,name,...fingerprint,state:'queued',createdAt:now,deadlineAt:now+120000};this.write(job);return publicJob(job);
     }catch(error){fs.rmSync(temporary,{force:true});throw error;}
+  }
+  async sendAgent({id,key,sender,signal,fetchImpl=fetch,timeoutMs=120000}){
+    this.assert(key,sender);const job=this.read(id),agent=agentWechatSettings(this.root);
+    if(!agent||job.accountScope!=='agent-wechat:'+agent.accountId||job.key!==key||job.sender!==sender)throw fault('FILE_REFERENCE_NOT_ALLOWED');
+    if(job.state==='confirmed'||job.state==='unconfirmed'||job.state==='failed')return publicJob(job);
+    const threadStateFile=path.join(this.root,'state','agent-wechat','thread-map.json');let threadState;
+    try{threadState=read(threadStateFile);}catch{throw fault('FILE_THREAD_NOT_MAPPED');}
+    if(threadState?.version!==1||threadState.accountId!==agent.accountId||!threadState.byNumericId)throw fault('FILE_THREAD_NOT_MAPPED');
+    const [,kind,numericId]=key.split(':');const threadId=threadState.byNumericId[numericId];
+    if(!threadId||!['private','group'].includes(kind))throw fault('FILE_THREAD_NOT_MAPPED');
+    const failJob=(state,error)=>{job.state=state;job.error=error;this.write(job);return publicJob(job);};
+    const base=agent.baseUrl,account='/v1/accounts/'+encodeURIComponent(agent.accountId),auth={authorization:'Bearer '+agent.token};
+    job.state='submitting';this.write(job);
+    let sourceId='';
+    try{
+      const bytes=fs.readFileSync(this.staged(job));if(bytes.length!==job.size||crypto.createHash('sha256').update(bytes).digest('hex')!==job.sha256)throw fault('FILE_STAGED_INVALID');
+      const form=new FormData();form.set('file',new Blob([bytes]),job.name);
+      const upload=await fetchImpl(base+account+'/uploads',{method:'POST',headers:{...auth,accept:'application/json'},body:form,redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(30000)]):AbortSignal.timeout(30000)});
+      if(!upload.ok)return failJob('failed','FILE_UPLOAD_FAILED');const owned=await upload.json();
+      if(typeof owned?.id!=='string'||!owned.id||owned.accountId!==agent.accountId)return failJob('failed','FILE_UPLOAD_IDENTITY_INVALID');sourceId=owned.id;
+      const requestBody=JSON.stringify({kind:'file',threadId,sourceId});
+      let response;
+      try{response=await fetchImpl(base+account+'/sends',{method:'POST',headers:{...auth,accept:'application/json','content-type':'application/json','idempotency-key':job.id},body:requestBody,redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});}
+      catch{
+        try{response=await fetchImpl(base+account+'/sends/by-idempotency-key?key='+encodeURIComponent(job.id),{headers:{...auth,accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(5000)});}catch{return failJob('unconfirmed','FILE_SEND_OUTCOME_UNKNOWN');}
+      }
+      if(!response.ok)return failJob('failed','FILE_SEND_REJECTED');let nativeJob=await response.json();
+      if(nativeJob?.accountId!==agent.accountId||typeof nativeJob.id!=='string'||nativeJob.kind!=='send')return failJob('unconfirmed','FILE_SEND_IDENTITY_UNKNOWN');
+      const deadline=Date.now()+timeoutMs;
+      while(Date.now()<deadline){
+        if(nativeJob.state==='accepted'){
+          job.state='confirmed';job.receipt=typeof nativeJob.serverMessageId==='string'?nativeJob.serverMessageId:'native-send-accepted';this.write(job);
+          await fetchImpl(base+account+'/uploads/'+encodeURIComponent(sourceId),{method:'DELETE',headers:{...auth,accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(5000)}).catch(()=>{});
+          return publicJob(job);
+        }
+        if(nativeJob.state==='failed'||nativeJob.state==='cancelled'||nativeJob.state==='expired')return failJob('failed',typeof nativeJob.reason==='string'?nativeJob.reason:'FILE_SEND_FAILED');
+        if(nativeJob.state==='needs_review'||nativeJob.state==='partial')return failJob('unconfirmed','FILE_SEND_OUTCOME_UNKNOWN');
+        await new Promise((resolve,reject)=>{let timer;const abort=()=>{clearTimeout(timer);signal.removeEventListener('abort',abort);reject(signal.reason??fault('FILE_SEND_CANCELLED'));};timer=setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},250);signal?.addEventListener('abort',abort,{once:true});});
+        const stateResponse=await fetchImpl(base+account+'/media-jobs/'+encodeURIComponent(nativeJob.id),{headers:{...auth,accept:'application/json'},redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(5000)]):AbortSignal.timeout(5000)});
+        if(!stateResponse.ok)return failJob('unconfirmed','FILE_SEND_STATUS_UNAVAILABLE');nativeJob=await stateResponse.json();
+        if(nativeJob?.accountId!==agent.accountId||nativeJob.id!==job.nativeJobId&&job.nativeJobId)return failJob('unconfirmed','FILE_SEND_IDENTITY_UNKNOWN');
+        job.nativeJobId=nativeJob.id;
+      }
+      return failJob('unconfirmed','FILE_SEND_OUTCOME_UNKNOWN');
+    }catch(error){
+      const code=/^FILE_[A-Z_]+$/.test(error?.code??error?.message)?error.code??error.message:'FILE_SEND_FAILED';
+      return failJob(code==='FILE_SEND_CANCELLED'?'unconfirmed':'failed',code);
+    }
   }
   status(id,key,sender){this.assert(key,sender);const job=this.read(id);if(job.key!==key||job.accountScope!==this.account()||job.sender!==sender&&!assistantAdministrator(this.settings().wechat,sender))throw fault('FILE_REFERENCE_NOT_ALLOWED');return publicJob(job);}
   async receive({id,key,sender,cwd,signal,fetchImpl=fetch}){
