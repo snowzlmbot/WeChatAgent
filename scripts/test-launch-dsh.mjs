@@ -25,7 +25,9 @@ test('launches non-Windows DSH detached with sanitized environment', () => {
     env: { all_proxy: 'socks5h://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890' },
     spawnImpl(file, args, options) { calls.push({ file, args, options }); return child; },
   });
-  assert.equal(executable, '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness');
+  assert.equal(executable, '/Applications/DeepSeek Harness.app');
+  assert.equal(calls[0].file, '/usr/bin/open');
+  assert.deepEqual(calls[0].args, ['-a', '/Applications/DeepSeek Harness.app']);
   assert.equal(calls[0].options.detached, true);
   assert.equal(calls[0].options.env.all_proxy, 'http://127.0.0.1:7890');
   assert.deepEqual(calls.slice(1), ['unref']);

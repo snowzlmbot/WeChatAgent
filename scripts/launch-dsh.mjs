@@ -49,14 +49,18 @@ export function dshExecutable(config, { platform = process.platform, home = proc
 export function launchDsh({ config, platform = process.platform, env = process.env, spawnImpl = spawn } = {}) {
   const executable = dshExecutable(config, { platform, home: env.HOME });
   if (platform === 'win32') throw new Error('Use launch-dsh.ps1 on Windows');
-  const child = spawnImpl(executable, [], {
+  const launchFile = platform === 'darwin' ? '/usr/bin/open' : executable;
+  const launchArgs = platform === 'darwin'
+    ? ['-a', path.dirname(path.dirname(path.dirname(executable)))]
+    : [];
+  const child = spawnImpl(launchFile, launchArgs, {
     cwd: path.dirname(executable),
     detached: true,
     stdio: 'ignore',
     env: dshEnvironment(env),
   });
   child.unref();
-  return executable;
+  return platform === 'darwin' ? launchArgs[1] : executable;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
