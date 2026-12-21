@@ -398,7 +398,9 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
     }
     if (['start', 'stop', 'restart', 'prepare'].includes(action)) return ps('manage.ps1', action);
     if (action === 'setup') return ps(fs.existsSync(path.join(root, 'config', 'distribution.json')) ? 'check-runtime.ps1' : 'setup.ps1');
-    if (action === 'dsh-open') return ps('launch-dsh.ps1');
+    if (action === 'dsh-open') return process.platform === 'win32'
+      ? ps('launch-dsh.ps1')
+      : node('launch-dsh.mjs');
     if (action === 'input-setup') return { ...ps('setup-input.ps1'), timeoutMs: 180000 };
     if (action === 'wechat-open') return ps('launch-hook-wechat.ps1', ...(snapshot().config.runtime.sender === 'wechat-hook' && fs.existsSync(path.join(root,'state/hook/native/build.previous.json')) ? ['-UpdateHook'] : []));
     if (action === 'hook-build') return ps('build-hook.ps1');
