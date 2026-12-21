@@ -23,6 +23,10 @@ export function agentWechatFileId(accountId, messageId, assetId) {
   return crypto.createHash('sha256').update('agent-wechat-file\0' + accountId + '\0' + messageId + '\0' + assetId).digest('hex');
 }
 
+export function agentWechatVoiceId(accountId, messageId) {
+  return crypto.createHash('sha256').update('agent-wechat-voice\0' + accountId + '\0' + messageId).digest('hex');
+}
+
 function requiredString(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(name + ' is required');
   return value.trim();
@@ -121,13 +125,18 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
     this.fileMapFile = config.fileMapFile === undefined || config.fileMapFile === null
       ? (this.stateFile ? path.join(path.dirname(this.stateFile), 'file-map.json') : null)
       : path.resolve(requiredString(config.fileMapFile, 'fileMapFile'));
+    this.voiceMapFile = config.voiceMapFile === undefined || config.voiceMapFile === null
+      ? (this.stateFile ? path.join(path.dirname(this.stateFile), 'voice-map.json') : null)
+      : path.resolve(requiredString(config.voiceMapFile, 'voiceMapFile'));
     this.threadIdToNumericId = new Map();
     this.numericIdToThreadId = new Map();
     this.imageMap = new Map();
     this.fileMap = new Map();
+    this.voiceMap = new Map();
     this.#loadThreadMappings();
     this.#loadImageMappings();
     this.#loadFileMappings();
+    this.#loadVoiceMappings();
     if (this.cursor === null && configuredCursor !== null) {
       this.cursor = configuredCursor;
       this.#saveThreadMappings({
@@ -326,6 +335,53 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
       throw error;
     }
     return { id: fileId, name, size };
+  }
+
+  #loadVoiceMappings() {
+    if (!this.voiceMapFile) return;
+    let state;
+    try {
+      const metadata = fs.lstatSync(this.voiceMapFile);
+      if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > MAX_RESPONSE_BYTES) throw new Error('Agent WeChat voice mapping state exceeds the size limit');
+      state = JSON.parse(fs.readFileSync(this.voiceMapFile, 'utf8').replace(/^\uFEFF/, ''));
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw new Error('Agent WeChat voice mapping state is invalid', { cause: error });
+    }
+    if (!isRecord(state) || state.version !== 1 || state.accountId !== this.accountId || !isRecord(state.entries) || Object.keys(state.entries).length > 4096) {
+      throw new Error('Agent WeChat voice mapping state is invalid');
+    }
+    for (const [voiceId, entry] of Object.entries(state.entries)) {
+      if (!/^[a-f0-9]{64}$/.test(voiceId) || !isRecord(entry) || typeof entry.messageId !== 'string' || !entry.messageId
+        || typeof entry.threadId !== 'string' || !entry.threadId || !['private', 'group'].includes(entry.kind)
+        || !/^[1-9]\d{0,9}$/.test(String(entry.conversationId)) || typeof entry.senderId !== 'string' || !entry.senderId
+        || voiceId !== agentWechatVoiceId(this.accountId, entry.messageId)) throw new Error('Agent WeChat voice mapping state is invalid');
+      this.voiceMap.set(voiceId, { messageId: entry.messageId, threadId: entry.threadId, kind: entry.kind, conversationId: String(entry.conversationId), senderId: entry.senderId });
+    }
+  }
+
+  #rememberVoice(messageId, threadId, kind, conversationId, senderId) {
+    if (!this.voiceMapFile) throw new Error('Agent WeChat voice mapping storage is not configured');
+    const voiceId = agentWechatVoiceId(this.accountId, messageId);
+    this.voiceMap.delete(voiceId);
+    this.voiceMap.set(voiceId, { messageId, threadId, kind, conversationId: String(conversationId), senderId });
+    let state;
+    while (this.voiceMap.size > 0) {
+      state = JSON.stringify({ version: 1, accountId: this.accountId, entries: Object.fromEntries(this.voiceMap) });
+      if (this.voiceMap.size <= 4096 && Buffer.byteLength(state, 'utf8') <= MAX_RESPONSE_BYTES) break;
+      this.voiceMap.delete(this.voiceMap.keys().next().value);
+    }
+    if (typeof state !== 'string' || Buffer.byteLength(state, 'utf8') > MAX_RESPONSE_BYTES) throw new RangeError('Agent WeChat voice mapping state exceeds the size limit');
+    fs.mkdirSync(path.dirname(this.voiceMapFile), { recursive: true });
+    const temporary = this.voiceMapFile + '.' + process.pid + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temporary, state, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      fs.renameSync(temporary, this.voiceMapFile);
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch {}
+      throw error;
+    }
+    return voiceId;
   }
 
   #mappingCandidate(threadIds) {
@@ -608,8 +664,9 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
     if (!isRecord(message) || message.id !== data.messageId || message.accountId !== this.accountId) return;
     const imageMessage = message.type === 3 || message.type === 47;
     const fileMessage = message.type === 49 && message.appMessageType === 6;
+    const voiceMessage = message.type === 34;
     if (message.threadId !== data.threadId || message.direction !== 'incoming'
-      || (!imageMessage && !fileMessage && message.type !== 1)
+      || (!imageMessage && !fileMessage && !voiceMessage && message.type !== 1)
       || (message.type === 1 && typeof message.body !== 'string')) return;
     if (typeof message.senderId !== 'string' || !message.senderId) return;
 
@@ -657,6 +714,15 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
       } catch (error) {
         this.#reportError(new Error('Agent WeChat file metadata is unavailable', { cause: error }));
       }
+    }
+    if (voiceMessage) {
+      const voiceId = this.#rememberVoice(message.id, message.threadId, kind, numericConversationId, message.senderId);
+      const durationValue = Number(message.durationSeconds ?? message.audioDurationSeconds ?? (Number.isFinite(message.durationMs) ? message.durationMs / 1000 : NaN));
+      segments.push({ type: 'record', data: {
+        file: 'wechatagent://voice/' + voiceId,
+        voice_id: voiceId,
+        ...(Number.isFinite(durationValue) && durationValue > 0 && durationValue <= 60 ? { duration: durationValue } : {}),
+      } });
     }
     if (!segments.length) return;
     const event = {

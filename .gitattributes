@@ -1,1 +1,2 @@
 scripts/console-server.mjs whitespace=cr-at-eol
+scripts/test-speech-plugin-standalone.mjs whitespace=cr-at-eol

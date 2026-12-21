@@ -62,7 +62,7 @@ test('the real ZIP works on a copied unchanged host with no bundled preset modul
   const installer=new PluginInstaller(workspace);let runtime;
   t.after(async()=>{await runtime?.dispose();installer.dispose();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));assert(root.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});});
   const previousSource=path.join(source,'optional-extensions/speech-recognition');
-  const oldFiles=process.env.WECHATAGENT_COMPAT_HOST?packageFiles(previousSource):unpackZip(fs.readFileSync(path.join(project,'optional-extensions/packages/speech-recognition-1.3.0.zip')));
+  const oldFiles=process.env.WECHATAGENT_COMPAT_HOST?packageFiles(previousSource):unpackZip(fs.readFileSync(path.join(project,'optional-extensions/packages/speech-recognition-'+manifest.version+'.zip')));
   const prior=installer.inspect({name:'previous.zip',zip:packZip(oldFiles).toString('base64')});installer.install(prior);
   catalog.updatePlugin(workspace,manifest.id,{revision:catalog.configuration(workspace).revision,enabled:true,permissions:['audio_read'],chats:[chat],settings:{endpoint:'https://gateway.invalid/team/v1',apiKey:'fixture-key',model:'tenant/recognizer-alias'}});
   runtime=new PluginRuntime({root:workspace,accountScope:'fixture-account',readAudio:async(_id,_chat,_plugin,options)=>{assert.equal(options.format,'wav');return {...audio,id};}});

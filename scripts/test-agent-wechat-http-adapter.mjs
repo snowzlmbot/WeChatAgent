@@ -8,6 +8,7 @@ import {
   AgentWechatHttpAdapter,
   agentWechatFileId,
   agentWechatImageId,
+  agentWechatVoiceId,
   onebotId,
 } from '../components/qq-bridge/src/adapters/wechat/agent-wechat-http-adapter.js';
 
@@ -244,6 +245,41 @@ test('incoming file message exposes a stable account-bound attachment reference'
     assert.deepEqual(saved.entries[message.files[0].id], {
       messageId: 'file-message-1', assetId: 'asset-file-1', threadId: 'group-1', kind: 'group',
       conversationId: String(onebotId('group-1')), senderId: 'wxid-sender', name: 'report.csv', size: 8192,
+    });
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('incoming voice message exposes a conversation-bound transcription reference when duration is absent', async t => {
+  const f = await fixture(t, async (request, response) => {
+    if (request.headers.authorization !== 'Bearer ' + token) return json(response, 401, {});
+    if (request.url === '/v1/accounts/account-1/events/stream?newest=true') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sse('1', 'message.committed', { direction: 'incoming', messageId: 'voice-message-1', threadId: 'direct-1' }));
+      return;
+    }
+    if (request.url === '/v1/accounts/account-1/messages/voice-message-1') return json(response, 200, {
+      id: 'voice-message-1', accountId: 'account-1', threadId: 'direct-1', senderId: 'wxid-alice',
+      type: 34, direction: 'incoming', body: null,
+    });
+    if (request.url === '/v1/accounts/account-1/threads/direct-1') return json(response, 200, {
+      id: 'direct-1', accountId: 'account-1', kind: 'direct', displayName: 'Alice', lastMessage: null,
+    });
+    return json(response, 404, {});
+  });
+  const stateFile = temporaryStateFile(t), adapter = f.adapter({ stateFile }), messages = [];
+  adapter.onMessage(message => messages.push(message));
+  await adapter.start();
+  try {
+    await waitFor(() => messages.length === 1);
+    const voiceId = agentWechatVoiceId('account-1', 'voice-message-1');
+    assert.equal(messages[0].message_type, 'record');
+    assert.deepEqual(messages[0].voice, { id: voiceId, durationSeconds: null });
+    const map = JSON.parse(fs.readFileSync(path.join(path.dirname(stateFile), 'voice-map.json'), 'utf8'));
+    assert.deepEqual(map.entries[voiceId], {
+      messageId: 'voice-message-1', threadId: 'direct-1', kind: 'private',
+      conversationId: String(onebotId('direct-1')), senderId: 'wxid-alice',
     });
   } finally {
     await adapter.stop();
