@@ -1269,12 +1269,13 @@ function paintJob() {
   if (!job) return;
   const name = actions[job.action]?.[0] ?? '操作';
   const running = job.state === 'running';
-  $('#job-title').textContent = name + (running ? '中' : job.state === 'succeeded' ? '完成' : '失败');
-  $('#job-dot').className = 'dot ' + (running ? 'warning' : job.state === 'succeeded' ? 'online' : 'failed');
+  const warning = job.state === 'succeeded' ? job.warning : '';
+  $('#job-title').textContent = name + (running ? '中' : job.state === 'succeeded' ? warning ? '完成（有提醒）' : '完成' : '失败');
+  $('#job-dot').className = 'dot ' + (running || warning ? 'warning' : job.state === 'succeeded' ? 'online' : 'failed');
   $('#job-description').textContent =
     job.state === 'failed'
       ? job.message || '检查下方详细信息，修正配置或完成准备后重试。'
-      : (actions[job.action]?.[1] ?? '');
+      : warning || (actions[job.action]?.[1] ?? '');
   const output = $('#job-output');
   const wasAtBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 50;
   output.textContent = job.output || '操作已开始，等待结果…';
@@ -1282,7 +1283,7 @@ function paintJob() {
   $('#job-state').textContent = running
     ? '正在执行 · 可收起此窗口'
     : job.state === 'succeeded'
-      ? '操作成功'
+      ? warning ? '操作成功 · 仍有待处理项' : '操作成功'
       : `操作未完成 · 退出码 ${job.exitCode}`;
   $('#job-retry').hidden = job.state !== 'failed';
   $('#job-recovery').hidden = job.state !== 'failed';

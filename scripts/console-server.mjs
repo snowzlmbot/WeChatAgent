@@ -506,8 +506,18 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       if (code === 0 && ['start', 'restart'].includes(body.action)) {
         if(initialConfigRevision!==snapshot().revision)throw fault('设置在启动期间发生变化，请重新应用。',409);
         if(optionalJson(preferenceFile).dshRestartRequired){
-          const health=await remote('http://127.0.0.1:'+snapshot().config.ports.dshPlugin+'/health',fs.readFileSync(path.join(root,'state/social-dsh-token.txt'),'utf8').trim());
-          if(!dshConfigurationMatches(root,snapshot().config,health))throw fault('DSH 仍未加载当前模型或插件配置。请准备配置，从托盘完整退出并重开 DSH，然后重试。',409);
+          let health=null;
+          try {
+            const tokenFile=path.join(root,'state/social-dsh-token.txt');
+            const token=fs.existsSync(tokenFile)?fs.readFileSync(tokenFile,'utf8').trim():'';
+            health=await remote('http://127.0.0.1:'+snapshot().config.ports.dshPlugin+'/health',token);
+          } catch {}
+          if(!dshConfigurationMatches(root,snapshot().config,health)){
+            job.warning='Agent WeChat 服务已启动；DSH 尚未加载当前模型或插件配置。完整重启 DSH 后，WeChatAgent 才能提供完整模型集成。';
+            job.dshRestartRequired=true;
+            output('\n提醒：Agent WeChat 服务已启动，但 DSH 尚未加载当前模型或插件配置。请完整重启 DSH 后再核对整体连接状态。\n');
+            return;
+          }
         }
         atomic(preferenceFile, { ...optionalJson(preferenceFile), pendingApply: false, dshRestartRequired:false });
       }
