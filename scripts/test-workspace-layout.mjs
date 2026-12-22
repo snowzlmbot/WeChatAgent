@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
 import {consoleRoute,routeKey,MAIN_PAGES,featureLocation,chatRows,filterChats,effectiveChatFeature} from '../public/console/layout-model.mjs';
 import {createWorkspaceLayout} from '../public/console/workspace-layout.js';
 const key='wechat:private:123',group='wechat:group:456';
@@ -30,6 +30,28 @@ test('merged chat rendering is read-only, escaped and retains one settings entry
 });
 test('offline DSH leaves contact settings available and never invents a session',async()=>{
  const f=fixture({offline:true}),before=JSON.stringify(f.state.config),html=await f.ui.chatsPage();assert.equal([...html.matchAll(/data-chat-select=/g)].length,2);assert.match(html,/任务与用量暂不可用/);assert.match(html,/初始化此聊天/);assert(!html.includes('native-123'));assert.equal(JSON.stringify(f.state.config),before);
+});
+test('console chat loading keeps the rest of the console available when Agent WeChat is offline',async()=>{
+ const source=fs.readFileSync('public/console/console.js','utf8');
+ const helperStart=source.indexOf('const chatUnavailableMessage');
+ const helperEnd=source.indexOf('function updateDraftUI()',helperStart);
+ assert(helperStart>=0 && helperEnd>helperStart);
+ const run=async(api)=>{
+  const state={chatLoadError:'',names:new Map()},messages=[];
+  await vm.runInNewContext(source.slice(helperStart,helperEnd)+';loadChats()',{api,state,showError:message=>messages.push(message)});
+  return {state,messages};
+ };
+ const offline=await run(async route=>{assert.equal(route,'/api/chats');throw new Error('daemon 不可达');});
+ assert.equal(offline.state.chatLoadError,'daemon 不可达');
+ assert.deepEqual(offline.messages,['聊天暂不可用：daemon 不可达 设置与诊断页面仍可使用。']);
+ const online=await run(async route=>{assert.equal(route,'/api/chats');return {chats:[{key:'wechat:private:123',name:'好友'}]};});
+ assert.equal(online.state.chatLoadError,'');
+ assert.deepEqual([...online.state.names], [['wechat:private:123','好友']]);
+ const loadBody=source.slice(source.indexOf('async function load()'),source.indexOf('// 聊天筛选'));
+ assert.match(loadBody,/loadChats\(\)/);
+ assert.doesNotMatch(loadBody,/api\(['"]\/api\/chats/);
+ assert.match(source,/page === 'chats' && state\.chatLoadError/);
+ assert.match(source,/if \(!state\.chatLoadError\) \$\('#connection-error'\)\.hidden = true;/);
 });
 
 test('memory shortcuts keep the selected saved chat and do not expose unsaved group drafts',async()=>{

@@ -125,6 +125,7 @@ async function fixture(t, { localDaemon = true } = {}) {
       return wxPath;
     },
     inspectProcess: async (pid) => processes.get(pid) ?? null,
+    listProcesses: async () => [...processes.values()],
     killProcess: async (pid, signal) => {
       kills.push({ pid, signal });
       const child = children.find((candidate) => candidate.pid === pid);
@@ -141,7 +142,9 @@ async function fixture(t, { localDaemon = true } = {}) {
       const child = new FakeChild(pid);
       children.push(child);
       const argv = [spawnOptions.argv0, ...args];
-      processes.set(pid, { pid, executable, argv, commandLine: argv.join(" ") });
+      processes.set(pid, runner.platform === 'win32'
+        ? { pid, executable, argv: null, commandLine: argv.join(" ") }
+        : { pid, executable, argv, commandLine: argv.join(" ") });
       spawnCalls.push({ executable, args, options: spawnOptions, child });
       if (args[0] === "serve") {
         child.stdout.write(TOKEN.slice(0, 12));
@@ -155,18 +158,36 @@ async function fixture(t, { localDaemon = true } = {}) {
         pid: 4900,
         executable: process.execPath,
         marker: context.marker,
-        argv: [marker, "--test-supervisor"],
+        ...(runner.platform === 'win32'
+          ? { commandLine: [marker, '--test-supervisor'].join(' ') }
+          : { argv: [marker, '--test-supervisor'] }),
       };
       processes.set(identity.pid, {
         pid: identity.pid,
         executable: identity.executable,
-        argv: identity.argv,
-        commandLine: identity.argv.join(" ") ,
+        ...(identity.argv ? { argv: identity.argv } : { commandLine: identity.commandLine }),
+        commandLine: identity.commandLine ?? identity.argv.join(" "),
       });
       return identity;
     },
   };
   return { root, stateDir, bridgeRoot, bridgeScriptPath, bridgeConfigPath, wxPath, config, runner, processes, children, spawnCalls, kills, get resolveNativeCalls() { return resolveNativeCalls; } };
+}
+
+async function addLegacySupervisor(value, { stateDir = join(value.root, 'checkout', 'state'), pid = 4800 } = {}) {
+  const marker = 'agent-wechat-service:legacy-checkout-marker';
+  const scriptPath = join(value.root, 'checkout', 'scripts', 'platform-service.mjs');
+  const configPath = join(value.root, 'checkout', 'config', 'wechatagent.json');
+  const argv = [marker, scriptPath, '--supervise', '--config', configPath, '--state-dir', stateDir, '--marker', marker];
+  const supervisor = { pid, executable: process.execPath, marker, startedAt: new Date().toISOString(), argv };
+  value.processes.set(pid, { pid, executable: process.execPath, argv, commandLine: argv.join(' ') });
+  await mkdir(join(stateDir, 'agent-wechat'), { recursive: true });
+  await writeFile(join(stateDir, 'agent-wechat/service.json'), JSON.stringify({
+    schemaVersion: 1, marker: 'legacy-checkout-marker', startedAt: new Date().toISOString(), phase: 'ready',
+    localDaemon: true, baseUrl: 'http://127.0.0.1:6174', accountId: 'account-1', serviceScript: scriptPath,
+    supervisor, children: { agentWechat: null, bridge: null },
+  }));
+  return { pid, stateDir, scriptPath };
 }
 
 test("start, status and stop own wx and bridge children; token goes through stdin and never reaches logs", async (t) => {
@@ -255,6 +276,66 @@ test("restart stops the previously owned service before starting a fresh healthy
   const record = JSON.parse(await readFile(join(value.stateDir, "agent-wechat/service.json"), "utf8"));
   assert.notEqual(record.children.agentWechat.pid, previousChildren[0]);
   await stopPlatformService({ stateDir: value.stateDir }, value.runner);
+});
+
+test('start stops a matching supervisor whose record belongs to a checkout state root', async (t) => {
+  const value = await fixture(t);
+  const legacy = await addLegacySupervisor(value);
+  const started = await startPlatformService(serviceOptions(value), value.runner);
+
+  assert.equal(started.healthy, true);
+  assert.equal(value.processes.has(legacy.pid), false);
+  assert.deepEqual(value.kills.filter(item => item.pid === legacy.pid), [{ pid: legacy.pid, signal: 'SIGTERM' }]);
+  const current = JSON.parse(await readFile(join(value.stateDir, 'agent-wechat/service.json'), 'utf8'));
+  assert.equal(current.accountId, 'account-1');
+  await stopPlatformService({ stateDir: value.stateDir }, value.runner);
+});
+
+test('start replaces a same-state supervisor whose recorded script is still in the checkout', async (t) => {
+  const value = await fixture(t);
+  const options = serviceOptions(value);
+  await startPlatformService(options, value.runner);
+  const previousChildren = value.children.map(child => child.pid);
+  const recordPath = join(value.stateDir, 'agent-wechat/service.json');
+  const record = JSON.parse(await readFile(recordPath, 'utf8'));
+  record.serviceScript = join(value.root, 'checkout', 'scripts', 'platform-service.mjs');
+  await writeFile(recordPath, JSON.stringify(record));
+
+  const started = await startPlatformService(options, value.runner);
+  assert.equal(started.healthy, true);
+  assert(previousChildren.every(pid => !value.processes.has(pid)));
+  assert.equal(value.spawnCalls.length, 4);
+  await stopPlatformService({ stateDir: value.stateDir }, value.runner);
+});
+
+test('restart and stop reconcile a matching supervisor even when only the installed state root is selected', async (t) => {
+  const value = await fixture(t);
+  const legacy = await addLegacySupervisor(value);
+  const options = { ...serviceOptions(value), config: value.config };
+  const restarted = await restartPlatformService(options, value.runner);
+
+  assert.equal(restarted.status, 'running');
+  assert.equal(restarted.restarted, true);
+  assert.equal(value.processes.has(legacy.pid), false);
+  const stopped = await stopPlatformService({ stateDir: value.stateDir, config: value.config }, value.runner);
+  assert.equal(stopped.stopped, true);
+  assert.equal(value.processes.size, 0);
+});
+
+test('Windows stop accepts case-insensitive executable identity while retaining exact command-line identity', async (t) => {
+  const value = await fixture(t);
+  value.runner.platform = 'win32';
+  value.runner.secureWindowsAcl = async () => {};
+  value.runner.verifyWindowsAcl = async () => ({
+    owner: 'S-1-5-21-current', current: 'S-1-5-21-current',
+    rules: [{ sid: 'S-1-5-21-current', type: 'Allow' }, { sid: 'S-1-5-18', type: 'Allow' }],
+  });
+  await startPlatformService(serviceOptions(value), value.runner);
+  for (const [pid, observed] of value.processes) value.processes.set(pid, { ...observed, executable: observed.executable.toUpperCase() });
+
+  const stopped = await stopPlatformService({ stateDir: value.stateDir }, value.runner);
+  assert.equal(stopped.stopped, true);
+  assert.equal(value.processes.size, 0);
 });
 
 test("stop refuses a recorded PID whose executable or command marker changed", async (t) => {

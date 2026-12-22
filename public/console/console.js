@@ -36,6 +36,7 @@ const state = {
   chatKind: 'all',
   names: new Map(),
   status: null,
+  chatLoadError: '',
   job: null,
   logs: null,
   loading: false,
@@ -266,6 +267,18 @@ function toast(message) {
 function showError(message) {
   $('#connection-error').textContent = message;
   $('#connection-error').hidden = false;
+}
+const chatUnavailableMessage = error =>
+  `聊天暂不可用：${error?.message || '未登录 Agent WeChat 或 daemon 不可达。'} 设置与诊断页面仍可使用。`;
+async function loadChats() {
+  try {
+    const chats = await api('/api/chats');
+    state.chatLoadError = '';
+    for (const chat of chats.chats ?? []) state.names.set(chat.key, chat.name);
+  } catch (error) {
+    state.chatLoadError = error?.message || '未登录 Agent WeChat 或 daemon 不可达。';
+    showError(chatUnavailableMessage(error));
+  }
 }
 function updateDraftUI() {
   if ($('#wechat-client-version'))
@@ -1145,6 +1158,8 @@ async function renderPage() {
     markup = `<section class="card">${empty('暂时无法读取', error.message, '<button class="button" id="retry-page">重试</button><a class="button" href="#overview">前往概览</a>', 'plug')}</section>`;
   }
   if (sequence !== renderSequence || state.page !== page) return;
+  if (page === 'chats' && state.chatLoadError)
+    markup = `<div class="notice error-notice" role="alert">${escapeHtml(chatUnavailableMessage({ message: state.chatLoadError }))}</div>` + markup;
   if (page === 'setup')
     markup += `<section class="card process-recovery-card">${header('端口与进程排查', '遇到端口占用、其他微信实例或连接失败时，先检查正在运行的进程。', '', 'tool')}<p class="card-description">检查不会停止程序。只有选中具体进程并再次确认后才会停止；随后可重新打开微信或 DSH，再重试配置。</p><button class="button" data-process-recovery>${icon('search')}检查端口与进程</button></section>`;
   $('#page-body').innerHTML = markup;
@@ -1197,7 +1212,7 @@ async function refreshStatus() {
   if (state.closed || state.shuttingDown) return;
   try {
     state.status = await api('/api/status');
-    $('#connection-error').hidden = true;
+    if (!state.chatLoadError) $('#connection-error').hidden = true;
     paintStatus();
     if (state.status.activeJob) {
       if (!state.job || state.job.id !== state.status.activeJob.id) $('#job-panel').hidden = false;
@@ -1456,10 +1471,10 @@ async function load() {
   const info = await fetch('/api/info').then(response => response.json());
   state.token = info.token;
   state.root = info.root;
-  const [config, roles, chats, deployment] = await Promise.all([
+  const [config, roles, , deployment] = await Promise.all([
     api('/api/config'),
     api('/api/roles'),
-    api('/api/chats'),
+    loadChats(),
     api('/api/deployment').catch(() => ({ installed: false })),
   ]);
   state.deployment = deployment;
@@ -1468,7 +1483,6 @@ async function load() {
   state.revision = config.revision;
   state.roles = roles.roles;
   personaCategoryUI.setData(roles.categories);
-  for (const chat of chats.chats) state.names.set(chat.key, chat.name);
   selectRoute(location.hash);
   if (deployment.installed) {
     $('#setup-nav').hidden = deployment.configured;
@@ -2005,7 +2019,7 @@ $('#refresh-button').addEventListener('click', async () => {
       toast('状态已刷新，未保存的草稿已保留。');
       return;
     }
-    const [config, roles] = await Promise.all([api('/api/config'), api('/api/roles')]);
+    const [config, roles] = await Promise.all([api('/api/config'), api('/api/roles'), loadChats()]);
     // A user can begin editing while the refresh request is in flight.
     if (hasDraft()) {
       await refreshStatus();

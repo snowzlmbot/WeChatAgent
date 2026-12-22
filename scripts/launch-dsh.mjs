@@ -7,6 +7,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export function dshEnvironment(env = process.env) {
   const result = { ...env };
+  // The console launches Node scripts through Electron's embedded Node runtime
+  // on packaged macOS/Linux builds. That flag must not leak into the separate
+  // DSH Electron application or it starts in Node mode instead of opening UI.
+  delete result.ELECTRON_RUN_AS_NODE;
   const httpProxy = result.HTTP_PROXY || result.http_proxy || '';
   for (const key of Object.keys(result)) {
     if (key.toLowerCase() !== 'all_proxy') continue;

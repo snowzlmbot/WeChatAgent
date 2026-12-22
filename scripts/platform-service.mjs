@@ -7,6 +7,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -268,6 +269,7 @@ async function prepareContext(options, runner = {}) {
     stopTimeoutMs: options.stopTimeoutMs ?? stopTimeoutMs,
     healthTimeoutMs: options.healthTimeoutMs ?? 750,
     serviceRecordPath: join(dataDir, "service.json"),
+    serviceScriptPath: runner.serviceScriptPath ?? scriptPath,
   };
 }
 
@@ -355,15 +357,189 @@ async function inspectProcess(pid, platform = process.platform) {
   return null;
 }
 
-function processMatches(entry, observed) {
-  const sameExecutable = process.platform === 'win32'
-    ? String(observed?.executable ?? '').toLowerCase() === String(entry.executable ?? '').toLowerCase()
-    : observed?.executable === entry.executable;
+function processMatches(entry, observed, platform = process.platform) {
+  const sameExecutable = normalizeServicePath(observed?.executable ?? '', platform)
+    === normalizeServicePath(entry.executable ?? '', platform);
   if (!observed || observed.pid !== entry.pid || !sameExecutable) return false;
-  if (process.platform === 'win32') return typeof entry.commandLine === 'string' && entry.commandLine === observed.commandLine;
+  if (platform === 'win32') return typeof entry.commandLine === 'string' && entry.commandLine === observed.commandLine;
   const command = observed.commandLine ?? observed.argv?.join(" ") ?? ""; if (!command.includes(entry.marker)) return false;
   if (entry.argv && observed.argv) return JSON.stringify(entry.argv) === JSON.stringify(observed.argv);
   return Boolean(entry.commandLine && entry.commandLine === observed.commandLine);
+}
+
+function splitCommandLine(commandLine) {
+  if (typeof commandLine !== 'string' || !commandLine) return [];
+  return commandLine.match(/"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s]+/g)?.map((part) => {
+    if ((part.startsWith('\"') && part.endsWith('\"')) || (part.startsWith("'") && part.endsWith("'"))) return part.slice(1, -1);
+    return part;
+  }) ?? [];
+}
+
+function processArguments(observed) {
+  return Array.isArray(observed?.argv) ? observed.argv : splitCommandLine(observed?.commandLine);
+}
+
+function argumentValue(args, name) {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] ?? null : null;
+}
+
+function argumentPath(args, name) {
+  const index = args.indexOf(name);
+  if (index < 0) return null;
+  const values = [];
+  for (let cursor = index + 1; cursor < args.length && !args[cursor].startsWith('--'); cursor++) values.push(args[cursor]);
+  return values.length ? values.join(' ') : null;
+}
+
+function platformSupervisorDescriptor(observed, platform) {
+  if (!observed || !Number.isSafeInteger(observed.pid) || observed.pid < 1) return null;
+  const args = processArguments(observed);
+  const superviseIndex = args.indexOf('--supervise');
+  if (superviseIndex < 0) return null;
+  const script = args.slice(1, superviseIndex).join(' ');
+  const scriptName = platform === 'win32' ? win32Path.basename(script) : script.split('/').at(-1);
+  const stateDir = argumentPath(args, '--state-dir');
+  const configPath = argumentPath(args, '--config');
+  const marker = args.find((value) => typeof value === 'string' && value.startsWith('agent-wechat-service:'))
+    ?? argumentValue(args, '--marker');
+  const absolute = (value) => typeof value === 'string' && (platform === 'win32' ? win32Path.isAbsolute(value) : isAbsolute(value));
+  if (scriptName?.toLowerCase() !== 'platform-service.mjs' || !absolute(script) || !absolute(stateDir) || !absolute(configPath)
+    || typeof marker !== 'string' || !marker.startsWith('agent-wechat-service:')) return null;
+  return { pid: observed.pid, scriptPath: script, stateDir, configPath, marker };
+}
+
+async function listObservedProcesses(runner, platform) {
+  if (typeof runner.listProcesses === 'function') {
+    const items = await runner.listProcesses();
+    if (!Array.isArray(items)) throw new Error('Could not enumerate local service processes');
+    return items;
+  }
+  const candidates = [];
+  if (platform === 'linux') {
+    for (const name of await readdir('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      let commandLine;
+      try { commandLine = (await readFile(`/proc/${name}/cmdline`)).toString().replaceAll('\0', ' ').trim(); }
+      catch (error) { if (['ENOENT', 'ESRCH', 'EACCES'].includes(error?.code)) continue; throw error; }
+      if (!commandLine.includes('platform-service.mjs') || !commandLine.includes('--supervise')) continue;
+      const observed = await inspectProcess(Number(name), platform);
+      if (observed) candidates.push(observed);
+    }
+    return candidates;
+  }
+  if (platform === 'darwin') {
+    const { stdout } = await execFile('/bin/ps', ['-axo', 'pid=,command='], { maxBuffer: 4 * 1024 * 1024 });
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+      if (!match || !match[2].includes('platform-service.mjs') || !match[2].includes('--supervise')) continue;
+      const observed = await inspectProcess(Number(match[1]), platform);
+      if (observed) candidates.push(observed);
+    }
+    return candidates;
+  }
+  if (platform === 'win32') {
+    const executable = process.env.SystemRoot
+      ? join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      : 'powershell.exe';
+    const script = [
+      `$ErrorActionPreference='Stop'`,
+      `$items=@(Get-CimInstance Win32_Process | Where-Object {$_.Name -match '^node(?:\\.exe)?$' -and $_.CommandLine -match 'platform-service\\.mjs' -and $_.CommandLine -match '--supervise'} | ForEach-Object {[ordered]@{pid=[int]$_.ProcessId;executable=[string]$_.ExecutablePath;commandLine=[string]$_.CommandLine}})`,
+      '$items | ConvertTo-Json -Compress -Depth 4',
+    ].join('; ');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const { stdout } = await execFile(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      env: windowsPowerShellEnvironment(process.env), windowsHide: true, maxBuffer: 2 * 1024 * 1024, timeout: 15000,
+    });
+    let items;
+    try { items = JSON.parse(stdout.trim() || '[]'); } catch { throw new Error('Could not parse local service process inventory'); }
+    return (Array.isArray(items) ? items : items ? [items] : []).map((item) => ({
+      pid: item.pid, executable: item.executable, commandLine: item.commandLine, argv: null,
+    }));
+  }
+  assertPlatform(platform);
+  return candidates;
+}
+
+async function serviceSupervisors(runner, platform) {
+  const processes = await listObservedProcesses(runner, platform);
+  return processes.flatMap((observed) => {
+    const descriptor = platformSupervisorDescriptor(observed, platform);
+    return descriptor ? [{ observed, descriptor }] : [];
+  });
+}
+
+function serviceIdentity(config) {
+  const agentWechat = config?.runtime?.agentWechat ?? config?.agentWechat ?? {};
+  const localDaemon = agentWechat.localDaemon !== false;
+  const baseUrl = localDaemon
+    ? `http://127.0.0.1:${parsePort(agentWechat)}`
+    : endpoint(agentWechat.baseUrl ?? agentWechat.endpoint, 'runtime.agentWechat.baseUrl');
+  return { accountId: String(agentWechat.accountId ?? ''), baseUrl, localDaemon };
+}
+
+function sameServiceIdentity(record, identity) {
+  return Boolean(identity && record?.accountId === identity.accountId
+    && record.baseUrl === identity.baseUrl && record.localDaemon === identity.localDaemon);
+}
+
+async function canonicalExistingPath(value, platform) {
+  if (typeof value !== 'string' || !value) return '';
+  if (platform === 'win32') return normalizeServicePath(value, platform);
+  return normalizeServicePath(await realpath(value).catch(() => resolve(value)), platform);
+}
+
+function recordServiceScript(record, platform) {
+  const declared = typeof record?.serviceScript === 'string' ? record.serviceScript : null;
+  const descriptor = platformSupervisorDescriptor(record?.supervisor, platform);
+  const value = declared ?? descriptor?.scriptPath;
+  return value ? normalizeServicePath(value, platform) : null;
+}
+
+async function stopServiceRecord(context, record, runner = {}) {
+  const owners = await verifyRecord(context, record, runner);
+  const children = [record.children.agentWechat, record.children.bridge].filter(Boolean);
+  for (const child of children) {
+    if (owners.get(child.pid)) await signalAndWait(child, runner, context.stopTimeoutMs);
+  }
+  if (owners.get(record.supervisor.pid)) await signalAndWait(record.supervisor, runner, context.stopTimeoutMs);
+  const current = await readRecord(context.serviceRecordPath);
+  if (current?.marker === record.marker) await rm(context.serviceRecordPath, { force: true });
+}
+
+async function reconcileOtherSupervisors(context, identity, runner = {}) {
+  const platform = runner.platform ?? process.platform;
+  if (!identity) return 0;
+  const currentStateDir = await canonicalExistingPath(context.stateDir, platform);
+  let stopped = 0;
+  for (const { observed, descriptor } of await serviceSupervisors(runner, platform)) {
+    if (observed.pid === process.pid) continue;
+    const candidateStateDir = await canonicalExistingPath(descriptor.stateDir, platform);
+    if (candidateStateDir === currentStateDir) continue;
+    let record = null;
+    const recordPath = join(descriptor.stateDir, 'agent-wechat', 'service.json');
+    try { record = await readRecord(recordPath); } catch { /* The supervisor command line remains independently verifiable. */ }
+    const candidateIdentity = record ?? await (async () => {
+      try { return serviceIdentity((await loadConfig({ configPath: descriptor.configPath }, context.env ?? process.env)).config); } catch { return null; }
+    })();
+    if (!sameServiceIdentity(candidateIdentity, identity)) continue;
+    if (record && !processMatches(record.supervisor, observed, platform)) {
+      throw new Error('PID ' + observed.pid + ' failed process identity validation; no process was signalled');
+    }
+    if (record?.supervisor?.pid === observed.pid && record.marker === descriptor.marker
+      && processMatches(record.supervisor, observed, platform)) {
+      const oldContext = await stateContext({ stateDir: descriptor.stateDir, stopTimeoutMs: context.stopTimeoutMs }, runner);
+      await stopServiceRecord(oldContext, record, runner);
+    } else {
+      const entry = {
+        pid: observed.pid, executable: observed.executable, marker: descriptor.marker, startedAt: new Date().toISOString(),
+        ...(Array.isArray(observed.argv) ? { argv: observed.argv } : { commandLine: observed.commandLine }),
+      };
+      await signalAndWait(entry, runner, context.stopTimeoutMs);
+    }
+    stopped++;
+  }
+  return stopped;
 }
 
 async function resolveNativeBinary(context, runner) {
@@ -657,10 +833,11 @@ async function ownProcessEntry(context, runner) {
 
 async function signalAndWait(entry, runner, timeoutMs) {
   if (!entry) return;
+  const platform = runner.platform ?? process.platform;
   const inspect = runner.inspectProcess ?? inspectProcess;
-  let observed = await inspect(entry.pid, runner.platform ?? process.platform);
+  let observed = await inspect(entry.pid, platform);
   if (!observed) return;
-  if (!processMatches(entry, observed)) throw new Error(`PID ${entry.pid} no longer matches its recorded service identity`);
+  if (!processMatches(entry, observed, platform)) throw new Error(`PID ${entry.pid} no longer matches its recorded service identity`);
   const kill = runner.killProcess ?? ((pid, signal) => process.kill(pid, signal));
   try {
     await kill(entry.pid, "SIGTERM");
@@ -670,9 +847,9 @@ async function signalAndWait(entry, runner, timeoutMs) {
   const wait = runner.sleep ?? ((milliseconds) => new Promise((resolveWait) => setTimeout(resolveWait, milliseconds)));
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    observed = await inspect(entry.pid, runner.platform ?? process.platform);
+    observed = await inspect(entry.pid, platform);
     if (!observed) return;
-    if (!processMatches(entry, observed)) throw new Error(`PID ${entry.pid} changed owner while stopping`);
+    if (!processMatches(entry, observed, platform)) throw new Error(`PID ${entry.pid} changed owner while stopping`);
     await wait(100);
   }
   throw new Error(`Process ${entry.pid} did not exit after SIGTERM`);
@@ -688,6 +865,7 @@ async function startSupervisor(context, runner = {}) {
     localDaemon: context.localDaemon,
     baseUrl: context.baseUrl,
     accountId: String((context.config.runtime.agentWechat ?? context.config.agentWechat)?.accountId ?? ''),
+    serviceScript: context.serviceScriptPath,
     supervisor,
     children: { agentWechat: null, bridge: null },
   };
@@ -770,11 +948,12 @@ async function startSupervisor(context, runner = {}) {
 
 async function verifyRecord(context, record, runner = {}) {
   const inspect = runner.inspectProcess ?? inspectProcess;
+  const platform = runner.platform ?? process.platform;
   const entries = [record.supervisor, record.children.agentWechat, record.children.bridge].filter(Boolean);
   const processes = new Map();
   for (const entry of entries) {
     const observed = await inspect(entry.pid, runner.platform ?? process.platform);
-    if (observed && !processMatches(entry, observed)) {
+    if (observed && !processMatches(entry, observed, platform)) {
       throw new Error(`PID ${entry.pid} failed process identity validation; no process was signalled`);
     }
     processes.set(entry.pid, Boolean(observed));
@@ -795,7 +974,7 @@ async function stateContext(options, runner) {
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
-  return { serviceRecordPath: join(dataDir, "service.json"), stateDir, stopTimeoutMs: options.stopTimeoutMs ?? stopTimeoutMs };
+  return { serviceRecordPath: join(dataDir, "service.json"), stateDir, stopTimeoutMs: options.stopTimeoutMs ?? stopTimeoutMs, env };
 }
 
 export async function startPlatformService(options = {}, runner = {}) {
@@ -803,19 +982,24 @@ export async function startPlatformService(options = {}, runner = {}) {
   const env = options.env ?? runner.env ?? process.env;
   const context = await prepareContext(options, runner);
   context.env = env;
+  await reconcileOtherSupervisors(context, serviceIdentity(context.config), runner);
   const previous = await readRecord(context.serviceRecordPath);
   if (previous) {
     const owners = await verifyRecord(context, previous, runner);
     if ([...owners.values()].some(Boolean)) {
-      if (previous.phase === "ready") {
+      const previousScript = recordServiceScript(previous, runner.platform ?? process.platform);
+      const currentScript = normalizeServicePath(context.serviceScriptPath, runner.platform ?? process.platform);
+      const sameScript = !previousScript || previousScript === currentScript;
+      if (previous.phase === "ready" && sameScript) {
         const status = await getPlatformServiceStatus({ stateDir: context.stateDir, config: context.config, configPath: context.configPath, env }, runner);
         if (status.healthy) return status;
-        await stopPlatformService({ stateDir: context.stateDir, stopTimeoutMs: context.stopTimeoutMs }, runner);
-        return startPlatformService({ ...options, marker: undefined }, runner);
+        await stopServiceRecord(context, previous, runner);
+      } else if (previous.phase === "ready" || !sameScript) {
+        await stopServiceRecord(context, previous, runner);
+      } else {
+        throw new Error("An agent-wechat supervisor is already starting or stopping");
       }
-      throw new Error("An agent-wechat supervisor is already starting or stopping");
-    }
-    await rm(context.serviceRecordPath, { force: true });
+    } else await rm(context.serviceRecordPath, { force: true });
   }
   if (runner.inlineSupervisor) {
     const handle = await startSupervisor(context, runner);
@@ -852,7 +1036,7 @@ export async function startPlatformService(options = {}, runner = {}) {
   child.once?.("error", () => {});
   const observed = await (runner.inspectProcess ?? inspectProcess)(child.pid, runner.platform ?? process.platform);
   const supervisorEntry = { pid: child.pid, executable: supervisorExecutable, marker, startedAt: new Date().toISOString(), ...(observed?.argv ? { argv: observed.argv } : { commandLine: observed?.commandLine }) };
-  if (!processMatches(supervisorEntry, observed)) {
+  if (!processMatches(supervisorEntry, observed, runner.platform ?? process.platform)) {
     try { child.kill("SIGTERM"); } catch {}
     throw new Error("Could not verify the detached platform-service supervisor");
   }
@@ -930,21 +1114,24 @@ export async function stopPlatformService(options = {}, runner = {}) {
   assertPlatform(runner.platform ?? process.platform);
   const context = await stateContext(options, runner);
   const record = await readRecord(context.serviceRecordPath);
-  if (!record) return { status: "stopped", stopped: false };
-  const owners = await verifyRecord(context, record, runner);
-  const children = [record.children.agentWechat, record.children.bridge].filter(Boolean);
-  for (const child of children) {
-    if (owners.get(child.pid)) await signalAndWait(child, runner, context.stopTimeoutMs);
+  let identity = null;
+  const env = options.env ?? runner.env ?? process.env;
+  if (options.config || options.configPath || env.WECHATAGENT_CONFIG_PATH || env.WECHATAGENT_CONFIG) {
+    try { identity = serviceIdentity((await loadConfig(options, env)).config); } catch { /* A verified service record still permits stopping its owner. */ }
   }
-  if (owners.get(record.supervisor.pid)) await signalAndWait(record.supervisor, runner, context.stopTimeoutMs);
-  const current = await readRecord(context.serviceRecordPath);
-  if (current?.marker === record.marker) await rm(context.serviceRecordPath, { force: true });
-  return { status: "stopped", stopped: true };
+  if (record) {
+    identity ??= { accountId: record.accountId, baseUrl: record.baseUrl, localDaemon: record.localDaemon };
+    await stopServiceRecord(context, record, runner);
+  }
+  const reconciled = await reconcileOtherSupervisors(context, identity, runner);
+  return { status: "stopped", stopped: Boolean(record) || reconciled > 0 };
 }
 
 export async function restartPlatformService(options = {}, runner = {}) {
   const stopped = await stopPlatformService({
     stateDir: options.stateDir,
+    config: options.config,
+    configPath: options.configPath,
     env: options.env,
     stopTimeoutMs: options.stopTimeoutMs,
   }, runner);
