@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,8 @@ export function dshEnvironment(env = process.env) {
   // on packaged macOS/Linux builds. That flag must not leak into the separate
   // DSH Electron application or it starts in Node mode instead of opening UI.
   delete result.ELECTRON_RUN_AS_NODE;
-  const httpProxy = result.HTTP_PROXY || result.http_proxy || '';
+  const httpProxy = [result.HTTP_PROXY, result.http_proxy]
+    .find(value => typeof value === 'string' && /^https?:\/\//i.test(value)) || '';
   for (const key of Object.keys(result)) {
     if (key.toLowerCase() !== 'all_proxy') continue;
     const value = String(result[key] ?? '');
@@ -48,6 +50,97 @@ function macBundlePath(config) {
   const configured = configuredPath(config);
   if (configured) return configured.toLowerCase().endsWith('.app') ? configured : '';
   return '/Applications/DeepSeek Harness.app';
+}
+
+function zshRcSource(fileName) {
+  if (fileName === '.zshenv') {
+    return [
+      'if [[ -n "${WECHATAGENT_DSH_ORIGINAL_ZDOTDIR:-}" ]]; then',
+      '  export ZDOTDIR="$WECHATAGENT_DSH_ORIGINAL_ZDOTDIR"',
+      '  local_rc="$ZDOTDIR/.zshenv"',
+      '  if [[ -r "$local_rc" ]]; then source "$local_rc"; fi',
+      '  export WECHATAGENT_DSH_USER_ZDOTDIR="${ZDOTDIR:-$WECHATAGENT_DSH_ORIGINAL_ZDOTDIR}"',
+      'fi',
+      'export ZDOTDIR="$WECHATAGENT_DSH_LAUNCH_ZDOTDIR"',
+    ].join('\n');
+  }
+  return [
+    'export ZDOTDIR="${WECHATAGENT_DSH_USER_ZDOTDIR:-$WECHATAGENT_DSH_ORIGINAL_ZDOTDIR}"',
+    'local_rc="$ZDOTDIR/' + fileName + '"',
+    'if [[ -r "$local_rc" ]]; then source "$local_rc"; fi',
+    'export WECHATAGENT_DSH_USER_ZDOTDIR="${ZDOTDIR:-$WECHATAGENT_DSH_USER_ZDOTDIR}"',
+    'export ZDOTDIR="$WECHATAGENT_DSH_LAUNCH_ZDOTDIR"',
+  ].join('\n');
+}
+
+function zshProxySanitizer() {
+  return [
+    'case "${ALL_PROXY:l}" in',
+    '  socks:*|socks4:*|socks5:*|socks5h:*)',
+    '    case "${HTTP_PROXY:l}" in',
+    '      http://*|https://*) export ALL_PROXY="$HTTP_PROXY" ;;',
+    '      *) case "${http_proxy:l}" in',
+    '           http://*|https://*) export ALL_PROXY="$http_proxy" ;;',
+    '           *) unset ALL_PROXY ;;',
+    '         esac ;;',
+    '    esac ;;',
+    'esac',
+    'case "${all_proxy:l}" in',
+    '  socks:*|socks4:*|socks5:*|socks5h:*)',
+    '    case "${http_proxy:l}" in',
+    '      http://*|https://*) export all_proxy="$http_proxy" ;;',
+    '      *) case "${HTTP_PROXY:l}" in',
+    '           http://*|https://*) export all_proxy="$HTTP_PROXY" ;;',
+    '           *) unset all_proxy ;;',
+    '         esac ;;',
+    '    esac ;;',
+    'esac',
+    'export ZDOTDIR="${WECHATAGENT_DSH_USER_ZDOTDIR:-$WECHATAGENT_DSH_ORIGINAL_ZDOTDIR}"',
+  ].join('\n');
+}
+
+/** Preserve the user's zsh startup settings, then normalize proxy values after .zlogin. */
+export function prepareMacZshLoginEnvironment(env, directory, { fsImpl = fs } = {}) {
+  if (path.basename(String(env.SHELL || '/bin/zsh')) !== 'zsh') return { ...env };
+  if (typeof env.HOME !== 'string' || !env.HOME) throw new Error('DSH_LOGIN_SHELL_HOME_MISSING');
+  const launchDirectory = path.resolve(directory);
+  const originalDirectory = path.resolve(env.ZDOTDIR || env.HOME);
+  fsImpl.mkdirSync(launchDirectory, { recursive: true, mode: 0o700 });
+  const directoryInfo = fsImpl.lstatSync(launchDirectory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) throw new Error('DSH_LOGIN_SHELL_DIRECTORY_INVALID');
+  const currentUid = process.getuid?.();
+  if (currentUid !== undefined && directoryInfo.uid !== currentUid) throw new Error('DSH_LOGIN_SHELL_DIRECTORY_OWNER_INVALID');
+  if ((directoryInfo.mode & 0o077) !== 0) fsImpl.chmodSync(launchDirectory, 0o700);
+  const files = {
+    '.zshenv': zshRcSource('.zshenv'),
+    '.zprofile': zshRcSource('.zprofile'),
+    '.zshrc': zshRcSource('.zshrc'),
+    '.zlogin': zshRcSource('.zlogin') + '\n' + zshProxySanitizer(),
+  };
+  for (const [name, contents] of Object.entries(files)) {
+    const file = path.join(launchDirectory, name);
+    try {
+      const existing = fsImpl.lstatSync(file);
+      if (!existing.isFile() || existing.isSymbolicLink()) throw new Error('DSH_LOGIN_SHELL_FILE_INVALID: ' + name);
+      if (currentUid !== undefined && existing.uid !== currentUid) throw new Error('DSH_LOGIN_SHELL_FILE_OWNER_INVALID: ' + name);
+      if ((existing.mode & 0o077) !== 0) fsImpl.chmodSync(file, 0o600);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    const temporary = file + '.' + process.pid + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      fsImpl.writeFileSync(temporary, contents + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      fsImpl.renameSync(temporary, file);
+    } finally {
+      try { fsImpl.unlinkSync(temporary); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    }
+  }
+  return {
+    ...env,
+    ZDOTDIR: launchDirectory,
+    WECHATAGENT_DSH_ORIGINAL_ZDOTDIR: originalDirectory,
+    WECHATAGENT_DSH_LAUNCH_ZDOTDIR: launchDirectory,
+  };
 }
 
 function plistExecutable(contents) {
@@ -131,15 +224,21 @@ export async function launchDsh({
   const executable = dshExecutable(config, { platform, home: env.HOME, fsImpl, execFileSyncImpl });
   if (platform === 'win32') throw new Error('Use launch-dsh.ps1 on Windows');
   const bundlePath = platform === 'darwin' ? macBundlePath(config) : '';
-  const command = bundlePath ? '/usr/bin/open' : executable;
-  const args = bundlePath ? ['-a', bundlePath] : [];
+  const sanitizedEnvironment = dshEnvironment(dshDotEnvEnvironment(env, fsImpl));
+  const childEnvironment = platform === 'darwin'
+    ? prepareMacZshLoginEnvironment(sanitizedEnvironment, path.join(root, 'state', 'dsh-launch', 'zsh-login'), { fsImpl })
+    : sanitizedEnvironment;
   let child;
   try {
-    child = spawnImpl(command, args, {
-      cwd: bundlePath ? path.dirname(bundlePath) : path.dirname(executable),
-      detached: !bundlePath,
+    // Start the actual executable with the sanitized environment first. A
+    // subsequent Launch Services request activates the already-running app
+    // (Electron's single-instance lock routes it to this process) and makes
+    // the GUI window and Host visible/ready without replacing its environment.
+    child = spawnImpl(executable, [], {
+      cwd: path.dirname(executable),
+      detached: true,
       stdio: 'ignore',
-      env: dshEnvironment(dshDotEnvEnvironment(env)),
+      env: childEnvironment,
     });
   } catch (error) {
     throw launcherError(executable, error);
@@ -150,7 +249,7 @@ export async function launchDsh({
     status: 'launch-requested',
     verified: false,
     executable,
-    pid: bundlePath ? null : Number.isInteger(child?.pid) ? child.pid : null,
+    pid: Number.isInteger(child?.pid) ? child.pid : null,
   };
   if (!child || typeof child.once !== 'function') {
     child?.unref?.();
@@ -162,7 +261,6 @@ export async function launchDsh({
     const removeListeners = () => {
       child.removeListener?.('spawn', onSpawn);
       child.removeListener?.('error', onError);
-      child.removeListener?.('close', onClose);
     };
     const onError = error => {
       if (settled) return;
@@ -170,32 +268,28 @@ export async function launchDsh({
       removeListeners();
       reject(launcherError(executable, error));
     };
-    const onClose = (code, signal) => {
-      if (!bundlePath || settled) return;
-      settled = true;
-      removeListeners();
-      if (code === 0) {
-        resolve({ ...requested, status: 'opened', verified: true });
-        return;
-      }
-      const error = new Error('Launch Services exited with ' + (signal ? 'signal ' + signal : 'code ' + code));
-      error.code = 'OPEN_FAILED';
-      reject(launcherError(executable, error));
-    };
     const onSpawn = () => {
       if (settled) return;
-      if (bundlePath) return;
       settled = true;
       removeListeners();
       // Keep an error listener on the detached child so a later OS error does
       // not become an unhandled event after the launcher result was returned.
       child.once('error', () => {});
       child.unref?.();
-      resolve({ ...requested, status: 'spawned', verified: true, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
+      if (!bundlePath) {
+        resolve({ ...requested, status: 'spawned', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
+        return;
+      }
+      try {
+        execFileSyncImpl('/usr/bin/open', ['-a', bundlePath], { encoding: 'utf8', stdio: 'ignore' });
+        resolve({ ...requested, status: 'activation-requested', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
+      } catch (error) {
+        const detail = error?.code && error?.message ? error.code + ': ' + error.message : String(error?.message ?? error);
+        resolve({ ...requested, status: 'spawned', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid, activationError: detail });
+      }
     };
     child.once('error', onError);
     child.once('spawn', onSpawn);
-    child.once('close', onClose);
   });
 }
 
