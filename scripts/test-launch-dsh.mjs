@@ -43,6 +43,29 @@ test('resolves the default macOS application executable from its Info.plist', ()
   }), '/Applications/DeepSeek Harness.app/Contents/MacOS/HarnessFromPlist');
 });
 
+test('opens macOS DSH bundles through Launch Services so the GUI window is presented', async () => {
+  const calls = [];
+  const child = new EventEmitter();
+  child.pid = 4321;
+  const launch = launchDsh({
+    config: { runtime: { dshDesktop: '/Applications/DSH Client.app' } },
+    platform: 'darwin',
+    env: { HOME: '/Users/TARGET', ALL_PROXY: 'socks5h://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890' },
+    fsImpl: { readFileSync(file) {
+      assert.equal(file, '/Applications/DSH Client.app/Contents/Info.plist');
+      return '<key>CFBundleExecutable</key><string>HarnessLauncher</string>';
+    } },
+    spawnImpl(file, args, options) { calls.push({ file, args, options }); return child; },
+  });
+  process.nextTick(() => { child.emit('spawn'); child.emit('close', 0, null); });
+  const result = await launch;
+  assert.deepEqual(result, { ok: true, status: 'opened', verified: true, executable: '/Applications/DSH Client.app/Contents/MacOS/HarnessLauncher', pid: null });
+  assert.equal(calls[0].file, '/usr/bin/open');
+  assert.deepEqual(calls[0].args, ['-a', '/Applications/DSH Client.app']);
+  assert.equal(calls[0].options.detached, false);
+  assert.equal(calls[0].options.env.ALL_PROXY, 'http://127.0.0.1:7890');
+});
+
 test('launches a Linux DSH path with sanitized environment and a verifiable result', async () => {
   const calls = [];
   const child = new EventEmitter();

@@ -44,6 +44,12 @@ function configuredPath(config) {
   return typeof value === 'string' && value.trim() ? value.trim() : '';
 }
 
+function macBundlePath(config) {
+  const configured = configuredPath(config);
+  if (configured) return configured.toLowerCase().endsWith('.app') ? configured : '';
+  return '/Applications/DeepSeek Harness.app';
+}
+
 function plistExecutable(contents) {
   const text = Buffer.isBuffer(contents) ? contents.toString('utf8') : String(contents ?? '');
   const match = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([\s\S]*?)<\/string>/i.exec(text);
@@ -124,11 +130,14 @@ export async function launchDsh({
 } = {}) {
   const executable = dshExecutable(config, { platform, home: env.HOME, fsImpl, execFileSyncImpl });
   if (platform === 'win32') throw new Error('Use launch-dsh.ps1 on Windows');
+  const bundlePath = platform === 'darwin' ? macBundlePath(config) : '';
+  const command = bundlePath ? '/usr/bin/open' : executable;
+  const args = bundlePath ? ['-a', bundlePath] : [];
   let child;
   try {
-    child = spawnImpl(executable, [], {
-      cwd: path.dirname(executable),
-      detached: true,
+    child = spawnImpl(command, args, {
+      cwd: bundlePath ? path.dirname(bundlePath) : path.dirname(executable),
+      detached: !bundlePath,
       stdio: 'ignore',
       env: dshEnvironment(dshDotEnvEnvironment(env)),
     });
@@ -141,7 +150,7 @@ export async function launchDsh({
     status: 'launch-requested',
     verified: false,
     executable,
-    pid: Number.isInteger(child?.pid) ? child.pid : null,
+    pid: bundlePath ? null : Number.isInteger(child?.pid) ? child.pid : null,
   };
   if (!child || typeof child.once !== 'function') {
     child?.unref?.();
@@ -150,16 +159,34 @@ export async function launchDsh({
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    const removeListeners = () => {
+      child.removeListener?.('spawn', onSpawn);
+      child.removeListener?.('error', onError);
+      child.removeListener?.('close', onClose);
+    };
     const onError = error => {
       if (settled) return;
       settled = true;
-      child.removeListener?.('spawn', onSpawn);
+      removeListeners();
+      reject(launcherError(executable, error));
+    };
+    const onClose = (code, signal) => {
+      if (!bundlePath || settled) return;
+      settled = true;
+      removeListeners();
+      if (code === 0) {
+        resolve({ ...requested, status: 'opened', verified: true });
+        return;
+      }
+      const error = new Error('Launch Services exited with ' + (signal ? 'signal ' + signal : 'code ' + code));
+      error.code = 'OPEN_FAILED';
       reject(launcherError(executable, error));
     };
     const onSpawn = () => {
       if (settled) return;
+      if (bundlePath) return;
       settled = true;
-      child.removeListener?.('error', onError);
+      removeListeners();
       // Keep an error listener on the detached child so a later OS error does
       // not become an unhandled event after the launcher result was returned.
       child.once('error', () => {});
@@ -168,6 +195,7 @@ export async function launchDsh({
     };
     child.once('error', onError);
     child.once('spawn', onSpawn);
+    child.once('close', onClose);
   });
 }
 
