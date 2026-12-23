@@ -138,8 +138,36 @@ test('launches DSH with sanitized macOS environment then activates the same app 
   assert.equal(calls[1], 'unref');
   assert.equal(calls[2].file, '/usr/bin/open');
   assert.deepEqual(calls[2].args, ['-a', '/Applications/DSH Client.app']);
-  assert.equal(calls[2].options.stdio, 'ignore');
+  assert.deepEqual(calls[2].options.stdio, ['ignore', 'pipe', 'pipe']);
   assert.equal(calls.length, 3, 'one executable spawn plus one activation request');
+});
+
+test('retries transient macOS Launch Services activation without spawning another DSH', async () => {
+  const calls = [];
+  const child = new EventEmitter();
+  child.pid = 8765;
+  child.unref = () => calls.push('unref');
+  let activationAttempts = 0;
+  const launch = launchDsh({
+    config: { runtime: { dshDesktop: '/Applications/DSH Client.app' } },
+    platform: 'darwin',
+    env: { HOME: '/Users/TARGET', SHELL: '/bin/bash' },
+    fsImpl: { readFileSync() { return '<key>CFBundleExecutable</key><string>HarnessLauncher</string>'; } },
+    spawnImpl(file, args, options) { calls.push({ file, args, options }); return child; },
+    execFileSyncImpl(file) {
+      calls.push(file);
+      activationAttempts++;
+      if (activationAttempts < 3) throw Object.assign(new Error('Launch Services is not ready'), { code: 'EAGAIN' });
+      return '';
+    },
+  });
+  process.nextTick(() => child.emit('spawn'));
+  const result = await launch;
+  assert.equal(result.status, 'activation-requested');
+  assert.equal(result.verified, false);
+  assert.equal(result.pid, 8765);
+  assert.equal(calls.filter(item => item?.file === '/Applications/DSH Client.app/Contents/MacOS/HarnessLauncher').length, 1);
+  assert.equal(calls.filter(item => item === '/usr/bin/open').length, 3);
 });
 
 test('reports GUI activation failure without claiming DSH launch failed or leaking the child handle', async () => {
@@ -153,14 +181,14 @@ test('reports GUI activation failure without claiming DSH launch failed or leaki
     env: { HOME: '/Users/TARGET', SHELL: '/bin/bash' },
     fsImpl: { readFileSync() { return '<key>CFBundleExecutable</key><string>HarnessLauncher</string>'; } },
     spawnImpl() { return child; },
-    execFileSyncImpl() { throw Object.assign(new Error('activation denied'), { code: 'EACCES' }); },
+    execFileSyncImpl() { throw Object.assign(new Error('activation denied'), { code: 'EACCES', stderr: Buffer.from('Launch Services denied activation') }); },
   });
   process.nextTick(() => child.emit('spawn'));
   const result = await launch;
   assert.equal(result.status, 'spawned');
   assert.equal(result.verified, false);
   assert.equal(result.pid, 9876);
-  assert.match(result.activationError, /EACCES: activation denied/);
+  assert.match(result.activationError, /EACCES: Launch Services denied activation: activation denied/);
   assert.deepEqual(calls, ['unref']);
 });
 

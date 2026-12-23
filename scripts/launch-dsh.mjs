@@ -268,7 +268,7 @@ export async function launchDsh({
       removeListeners();
       reject(launcherError(executable, error));
     };
-    const onSpawn = () => {
+    const onSpawn = async () => {
       if (settled) return;
       settled = true;
       removeListeners();
@@ -280,13 +280,24 @@ export async function launchDsh({
         resolve({ ...requested, status: 'spawned', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
         return;
       }
-      try {
-        execFileSyncImpl('/usr/bin/open', ['-a', bundlePath], { encoding: 'utf8', stdio: 'ignore' });
-        resolve({ ...requested, status: 'activation-requested', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
-      } catch (error) {
-        const detail = error?.code && error?.message ? error.code + ': ' + error.message : String(error?.message ?? error);
-        resolve({ ...requested, status: 'spawned', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid, activationError: detail });
+      let activationError;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) await new Promise(done => setTimeout(done, 150 * (2 ** (attempt - 1))));
+        try {
+          execFileSyncImpl('/usr/bin/open', ['-a', bundlePath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+          resolve({ ...requested, status: 'activation-requested', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid });
+          return;
+        } catch (error) {
+          activationError = error;
+        }
       }
+      const detail = [
+        activationError?.code,
+        activationError?.stderr?.toString?.().trim(),
+        activationError?.stdout?.toString?.().trim(),
+        activationError?.message,
+      ].filter(Boolean).join(': ');
+      resolve({ ...requested, status: 'spawned', verified: false, pid: Number.isInteger(child.pid) ? child.pid : requested.pid, activationError: detail || 'Launch Services activation failed after 4 attempts' });
     };
     child.once('error', onError);
     child.once('spawn', onSpawn);
