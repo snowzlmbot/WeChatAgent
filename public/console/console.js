@@ -1,5 +1,5 @@
 import { sessionUsage } from './session-usage.js';
-import { consoleRoute, routeKey, SETTINGS_SECTIONS, requiresRestart, withoutLiveSettings } from './layout-model.mjs';
+import { consoleRoute, routeKey, SETTINGS_SECTIONS, requiresRestart, hasPendingRestart, withoutLiveSettings } from './layout-model.mjs';
 import { createWorkspaceLayout } from './workspace-layout.js';
 import { createMemoryUI } from './memory-view.js';
 import { createAssistantFeedbackUI } from './assistant-feedback.js';
@@ -290,6 +290,8 @@ function updateDraftUI() {
     $('#wechat-client-version').value = state.draft?.hook?.expectedVersion ?? state.config?.hook?.expectedVersion ?? '';
   $('#save-bar').hidden = !hasDraft();
   document.body.classList.toggle('has-draft', hasDraft());
+  for (const tag of document.querySelectorAll('[data-restart-path]'))
+    tag.hidden = !hasPendingRestart(tag.dataset.restartPath, state.config, state.draft);
   // 说明本次改动何时生效：只改了即时生效的配置时，不再笼统提示"其他设置需重启"
   const saveNote = $('#save-bar span');
   if (saveNote && hasDraft())
@@ -378,7 +380,9 @@ function confirmAction(title, description, label, callback) {
 }
 // 保存后需要重启服务才生效的设置，在标签旁标注（判断规则与服务器共用 layout-model.mjs）
 const restartTag = path =>
-  requiresRestart(path) ? '<span class="restart-tag" title="保存后需要重启服务才会生效">需重启</span>' : '';
+  requiresRestart(path)
+    ? '<span class="restart-tag" data-restart-path="' + escapeHtml(path) + '" title="此项更改保存后需要重启服务才会生效" hidden>需重启</span>'
+    : '';
 // 人格列表副标题：显示实际使用情况，而不是每项都相同的说明
 const roleUsage = name => {
   const count = Object.values(state.draft.persona.chats ?? {}).filter(value => value === name).length;

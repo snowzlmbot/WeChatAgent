@@ -34,6 +34,9 @@ export const LIVE_WECHAT_SECTIONS = [
 ];
 export const requiresRestart = path =>
   path !== 'input.paused' && !LIVE_WECHAT_SECTIONS.some(section => path === 'wechat.' + section || path.startsWith('wechat.' + section + '.'));
+const valueAtPath = (object, path) => path.split('.').reduce((value, key) => value?.[key], object);
+export const hasPendingRestart = (path, saved, draft) =>
+  requiresRestart(path) && JSON.stringify(valueAtPath(saved, path)) !== JSON.stringify(valueAtPath(draft, path));
 export function withoutLiveSettings(config) {
   const copy = structuredClone(config);
   for (const section of LIVE_WECHAT_SECTIONS) delete copy.wechat?.[section];

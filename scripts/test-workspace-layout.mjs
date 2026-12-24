@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
-import {consoleRoute,routeKey,MAIN_PAGES,featureLocation,chatRows,filterChats,effectiveChatFeature} from '../public/console/layout-model.mjs';
+import {consoleRoute,routeKey,MAIN_PAGES,featureLocation,chatRows,filterChats,effectiveChatFeature,hasPendingRestart} from '../public/console/layout-model.mjs';
 import {createWorkspaceLayout} from '../public/console/workspace-layout.js';
 const key='wechat:private:123',group='wechat:group:456';
 const config=()=>({wechat:{whitelist:{private:['123'],groups:['456']},workModes:{[key]:'assistant'},search:{enabled:false,chats:{[key]:true}},stickers:{enabled:true,chats:{}},proactive:{enabled:false,chats:{[group]:true}},context:{enabled:true,maxTokens:100000,chats:{[group]:0}},assistant:{fileTransferChats:{[key]:true}},dshAccess:{chats:{[key]:{mode:'native',preset:'standard',skills:['saved'],tools:['read'],remoteApproval:true}}}},persona:{default:'默认人格',chats:{[key]:'助手人格'}}});
@@ -15,6 +15,18 @@ test('main entries preserve legacy links and isolate memory subpage routes',()=>
  assert.deepEqual(consoleRoute('#sessions'),{page:'chats',detail:'usage'});assert.deepEqual(consoleRoute('#behavior'),{page:'settings',section:'chat'});assert.equal(routeKey(consoleRoute('#connections')),'settings/connections');assert.equal(routeKey(consoleRoute('#tools')),'settings/diagnostics');assert.equal(routeKey(consoleRoute('#logs')),'settings/logs');
  assert.equal(routeKey(consoleRoute('#settings/assistant')),'settings/assistant');assert.equal(routeKey(consoleRoute('#stickers/sources')),'stickers/sources');assert.equal(routeKey(consoleRoute('#extensions/network')),'extensions/network');assert.equal(consoleRoute('#settings/unknown').section,'chat');assert.equal(consoleRoute('#not-a-page').page,'overview');
  const html=fs.readFileSync('public/console/index.html','utf8'),entries=[...html.matchAll(/data-page="([^"]+)"/g)].map(match=>match[1]).filter(id=>id!=='setup');assert.deepEqual(entries,MAIN_PAGES);
+});
+test('restart indicators follow actual changed non-live fields and disappear when drafts return to baseline',()=>{
+ const saved={runtime:{dshDesktop:'/Applications/DeepSeek Harness.app'},dsh:{provider:'deepseek-account',model:'deepseek-flash'},wechat:{stickers:{enabled:true}}};
+ const draft=structuredClone(saved);
+ assert.equal(hasPendingRestart('runtime.dshDesktop',saved,draft),false);
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),false);
+ draft.dsh.provider='openai';
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),true);
+ assert.equal(hasPendingRestart('dsh.model',saved,draft),false);
+ assert.equal(hasPendingRestart('wechat.stickers.enabled',saved,{...draft,wechat:{stickers:{enabled:false}}}),false);
+ draft.dsh.provider=saved.dsh.provider;
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),false);
 });
 test('feature links lead to one canonical configuration without changing permission policy',()=>{
  assert.equal(featureLocation('native-search'),'#extensions/network');assert.equal(featureLocation('native-web-reader'),'#extensions/network');assert.equal(featureLocation('dsh-meme'),'#stickers/sources');assert.equal(featureLocation('native-stickers'),'#stickers/sending');assert.equal(featureLocation('native-proactive'),'#settings/chat');assert.equal(featureLocation('native-context'),'#settings/context');assert.equal(featureLocation('native-member-memory'),null);assert.equal(featureLocation('third-party'),null);
