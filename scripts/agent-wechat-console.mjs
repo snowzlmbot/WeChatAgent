@@ -115,8 +115,10 @@ export function createAgentWechatConsole({ root, configFor, fetchImpl = fetch })
     return rows.filter(item => item && typeof item.id === 'string').map(item => ({
       id: item.id,
       alias: typeof item.alias === 'string' ? item.alias : null,
+      authenticated: item.authenticated === true,
       authentication: typeof item.authentication === 'string' ? item.authentication : null,
       connection: typeof item.connection === 'string' ? item.connection : null,
+      contactSyncReady: item.contactSyncReady === true,
     }));
   }
 

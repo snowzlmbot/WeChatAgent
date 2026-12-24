@@ -14,7 +14,7 @@ test('Agent WeChat console lists accounts from the native items response and sta
     calls.push({ path: parsed.pathname + parsed.search, method: options.method ?? 'GET', authorization: options.headers?.authorization });
     if (parsed.pathname === '/health') return Response.json({ status: 'ok' });
     if (parsed.pathname === '/v1/status') return Response.json({ version: { product: 'agent-wechat', backend: 'native' } });
-    if (parsed.pathname === '/v1/accounts') return Response.json({ items: [{ id: 'primary', alias: 'WeChatAgent', authentication: 'authenticated', connection: 'online' }] });
+    if (parsed.pathname === '/v1/accounts') return Response.json({ items: [{ id: 'primary', alias: 'WeChatAgent', authenticated: true, authentication: 'authenticated', connection: 'online', contactSyncReady: true }] });
     if (parsed.pathname === '/v1/accounts/primary/auth/login') return Response.json({ id: 'login-op-1', state: 'queued' });
     if (parsed.pathname === '/v1/accounts/primary/account-operations/login-op-1') return Response.json({ id: 'login-op-1', state: 'awaiting_scan' });
     if (parsed.pathname === '/v1/accounts/primary/account-operations/login-op-1/qr') {
@@ -31,7 +31,9 @@ test('Agent WeChat console lists accounts from the native items response and sta
   const status = await client.status();
   assert.equal(status.ok, true);
   assert.equal(status.account.id, 'primary');
+  assert.equal(status.account.authenticated, true);
   assert.equal(status.account.connection, 'online');
+  assert.equal(status.account.contactSyncReady, true);
   assert.deepEqual(status.accounts.map(account => account.id), ['primary']);
   const login = await client.beginQrLogin();
   assert.deepEqual(login, { accountId: 'primary', operationId: 'login-op-1', state: 'queued' });

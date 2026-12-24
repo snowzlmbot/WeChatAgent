@@ -274,6 +274,11 @@ async function loadChats() {
   try {
     const chats = await api('/api/chats');
     state.chatLoadError = '';
+    const connectionError = $('#connection-error');
+    if (connectionError.textContent.startsWith('聊天暂不可用：')) {
+      connectionError.textContent = '';
+      connectionError.hidden = true;
+    }
     for (const chat of chats.chats ?? []) state.names.set(chat.key, chat.name);
   } catch (error) {
     state.chatLoadError = error?.message || '未登录 Agent WeChat 或 daemon 不可达。';

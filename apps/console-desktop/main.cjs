@@ -6,14 +6,15 @@ const { projectDirectory, safeNavigation, externalWebUrl, windowPlacement } = re
 const { bootstrapDeployment } = require('./deployment.cjs');
 const { createAppearanceStore, strengthOf } = require('./appearance.cjs');
 const {createShutdownController}=require('./shutdown.cjs');
-const {resolveStorageLocation,migrationPlan,retainDsh,deploymentStorageOptions,prepareDataHome,rebindExternalDsh,stopLegacyServices}=require('./storage-location.cjs');
+const {resolveStorageLocation,existingLegacyDataHome,migrationPlan,retainDsh,deploymentStorageOptions,prepareDataHome,rebindExternalDsh,stopLegacyServices}=require('./storage-location.cjs');
 
 app.setName('WeChatAgent');
 app.setAppUserModelId('local.wechatagent.desktop');
 const installedDistribution = app.isPackaged && fs.existsSync(path.join(process.resourcesPath, 'project', 'deployment.json'));
 const legacyHome=path.join(app.getPath('appData'),'WeChatAgent');
+const legacyLiveHome=existingLegacyDataHome(legacyHome);
 let storage=null,storageFailure=null;
-try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME||undefined,fallback:path.join(app.getPath('userData'),'data')});}catch(error){storageFailure=error;}
+try{if(installedDistribution)storage=resolveStorageLocation({appDir:path.dirname(process.resourcesPath),legacyHome,override:process.env.WECHATAGENT_TEST_DATA_HOME||undefined,fallback:legacyLiveHome||path.join(app.getPath('userData'),'data')});}catch(error){storageFailure=error;}
 const deploymentHome = storage?.dataHome || process.env.WECHATAGENT_TEST_DATA_HOME || legacyHome;
 let deployment = null;
 const root = installedDistribution ? path.join(deploymentHome, 'workspace') : projectDirectory(process.resourcesPath, __dirname, app.isPackaged);

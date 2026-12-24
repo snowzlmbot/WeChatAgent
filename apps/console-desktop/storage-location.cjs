@@ -8,6 +8,13 @@ const same=(a,b)=>path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase();
 const within=(base,file)=>same(base,file)||path.resolve(file).toLowerCase().startsWith(path.resolve(base).toLowerCase()+path.sep);
 const json=file=>{try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}catch{throw Error('本机数据文件格式无效：'+path.basename(file)+'。原文件已保留。');}};
 const existsConfig=home=>typeof home==='string'&&fs.existsSync(path.join(home,'workspace/config/wechatagent.json'));
+// Older macOS installs used data-live. Prefer that existing live workspace
+// when a newer bundle is installed without a storage.ini, so a rebuild does
+// not silently boot a second empty data tree under the default `data` path.
+function existingLegacyDataHome(legacyHome, fsImpl=fs){
+ const candidate=typeof legacyHome==='string'&&legacyHome ? path.join(legacyHome,'data-live') : '';
+ return candidate&&fsImpl.existsSync(path.join(candidate,'workspace/config/wechatagent.json')) ? candidate : '';
+}
 const atomic=(file,data)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const temp=file+'.'+crypto.randomUUID()+'.tmp';fs.writeFileSync(temp,JSON.stringify(data,null,2)+'\n',{mode:0o600});fs.renameSync(temp,file);};
 function windowsEnv(){const env={...process.env};for(const key of Object.keys(env))if(key.toLowerCase()==='psmodulepath')delete env[key];env.PSModulePath=path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/Modules')+(process.env.ProgramFiles?';'+path.join(process.env.ProgramFiles,'WindowsPowerShell/Modules'):'');return env;}
 function noLinks(file){for(let p=path.resolve(file);;p=path.dirname(p)){let stat;try{stat=fs.lstatSync(p);}catch(error){if(error.code!=='ENOENT')throw error;}if(stat?.isSymbolicLink())throw Error('数据目录不能通过符号链接或目录联接访问。');if(path.dirname(p)===p)break;}}
@@ -183,4 +190,4 @@ async function stopLegacyServices(plan,resourcesPath){
  const exe=path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe');
  await new Promise((resolve,reject)=>execFile(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(resourcesPath,'project/scripts/stop-legacy-services.ps1'),'-LegacyRoot',path.join(plan.source,'workspace')],{env:windowsEnv(),windowsHide:true,timeout:70000,maxBuffer:1024*1024},error=>error?reject(Error('未能停止旧版后台服务。旧数据仍在原处，请退出旧版服务后重试迁移。')):resolve()));
 }
-module.exports={resolveStorageLocation,validateLocation,migrationPlan,retainDsh,deploymentStorageOptions,prepareDataHome,rebasePath,rebaseJson,assertMigrationIdle,rebindExternalDsh,stopLegacyServices};
+module.exports={resolveStorageLocation,validateLocation,existingLegacyDataHome,migrationPlan,retainDsh,deploymentStorageOptions,prepareDataHome,rebasePath,rebaseJson,assertMigrationIdle,rebindExternalDsh,stopLegacyServices};

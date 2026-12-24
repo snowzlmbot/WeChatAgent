@@ -1,6 +1,6 @@
 # 单独安装 DSH
 
-WeChatAgent 安装包不再携带 DSH 桌面程序，也不自动下载或安装 DSH。桥接插件 0.4.1 使用 `@deepseek-ai/dsh-llm` 0.3.0-rc.4，并固定兼容 DSH 0.3.0-rc.4。升级插件后需要从托盘完整退出并重开 DSH，使已安装插件的依赖与组件重新加载；DSH 0.2.x 的旧插件依赖不再作为当前跨平台 Agent WeChat transport 的兼容组合。
+WeChatAgent 安装包不再携带 DSH 桌面程序，也不自动下载或安装 DSH。桥接插件 0.4.1 使用 `@deepseek-ai/dsh-llm` 0.3.0-rc.4，并兼容同一 0.3.x 预发布系列（包括 DSH 0.3.0-rc.4 与 0.3.0-rc.5）。升级插件后需要从托盘完整退出并重开 DSH，使已安装插件的依赖与组件重新加载；DSH 0.2.x 的旧插件依赖不再作为当前跨平台 Agent WeChat transport 的兼容组合。
 
 1. 在“首次配置 → 安装并连接 DSH”点击“下载安装 DSH”，打开 [DSH 官方下载页面](https://www.deepseek.com/harness/)，选择 Windows 安装程序完成安装。已有可用 DSH 可继续使用。
 2. 选择已安装的 `DeepSeek Harness.exe`，保存设置。也可以手动打开已配置好插件的 DSH，不填写自动启动路径。
