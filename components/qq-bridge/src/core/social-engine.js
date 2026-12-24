@@ -353,7 +353,10 @@ export class SocialEngine {
       const wakeContext=wakeHint?{...wakeHint,direct:true}:undefined;
       const maxTextParts=checkedReplyMessageLimit(savedRequest?savedRequest.metadata.replyMaxMessages??2:this.maxTextPartsFor(key));
       const notebookRequest=this.notebookEnabledFor(key)?notebookQuery(rows,this.buffer.recent(key,this.buffer.maxPerChat)):null;
-      let metadata = { ...this.connection?.metadata(),replyMaxMessages:maxTextParts,...(notebookRequest?{fishNotebookRequest:notebookRequest}:{}),...(workMode==='assistant'?{assistantSender:this.assistantChatOnly?verifiedAssistantSender(rows[0]):rows[0].sender_wxid,...(this.assistantChatOnly?{assistantChatOnly:true,memeLibraryDisabled:true}:{}),...(!this.assistantChatOnly&&parseAssistantCommand(rows[0].text,this.wakeWords)?.action==='continue'?{assistantParentId:parseAssistantCommand(rows[0].text,this.wakeWords).taskId}:{}),files:this.assistantChatOnly?[]:rows.flatMap(row=>row.files??[]).slice(0,3)}:{}),persona: role, personaName: this.personaNameFor(key),workMode,
+      const assistantCommand = workMode === 'assistant' && !this.assistantChatOnly
+        ? parseAssistantCommand(rows[0].text, this.wakeWords)
+        : null;
+      let metadata = { ...this.connection?.metadata(),replyMaxMessages:maxTextParts,...(notebookRequest?{fishNotebookRequest:notebookRequest}:{}),...(workMode==='assistant'?{assistantSender:this.assistantChatOnly?verifiedAssistantSender(rows[0]):rows[0].sender_wxid,...(this.assistantChatOnly?{assistantChatOnly:true,memeLibraryDisabled:true}:{}),...(assistantCommand?.action==='new'?{assistantTaskRequest:true}:{}),...(assistantCommand?.action==='continue'?{assistantParentId:assistantCommand.taskId}:{}),files:this.assistantChatOnly?[]:rows.flatMap(row=>row.files??[]).slice(0,3)}:{}),persona: role, personaName: this.personaNameFor(key),workMode,
         ...(wakeContext?{wakeContext}:{}),
         historyExcludeIds:rows.map(row=>row.id),
         conversationName: message.conversation_name ?? rows.at(-1)?.conversation_name ?? '',

@@ -25,9 +25,13 @@ test('provider selection follows saved configuration immediately and keeps DSH c
   assert.equal((await router.connectionHealth()).instanceId, 'wechatagent-agent-router-v1');
   assert.equal((await router.connectionHealth()).provider, 'openclaw');
   assert.equal(await router.followup('wechat:private:1', 'image', { images: [{ id: 'x' }] }), 'RESPOND: DSH');
-  assert.equal(await router.followup('wechat:private:1', 'task', { workMode: 'assistant' }), 'RESPOND: DSH');
-  assert.equal(await router.followup('wechat:private:1', 'web', { webReaderUrls: ['https://example.test'] }), 'RESPOND: DSH');
-  assert.deepEqual(calls.map(row => row[0]), ['dsh', 'openclaw', 'dsh', 'dsh', 'dsh']);
+  assert.equal(await router.followup('wechat:private:1', 'assistant chat', { workMode: 'assistant' }), 'RESPOND: OpenClaw');
+  assert.equal(await router.followup('wechat:private:1', 'new task', { workMode: 'assistant', assistantTaskRequest: true }), 'RESPOND: DSH');
+  assert.equal(await router.followup('wechat:private:1', 'continue task', { workMode: 'assistant', assistantParentId: 'task-1' }), 'RESPOND: DSH');
+  assert.equal(await router.followup('wechat:private:1', 'file task', { workMode: 'assistant', files: [{ id: 'file-1' }] }), 'RESPOND: DSH');
+  assert.equal(await router.followup('wechat:private:1', 'image', { images: [{ id: 'x' }] }), 'RESPOND: DSH');
+  assert.equal(await router.followup('wechat:private:1', 'web', { webReaderUrls: ['https://example.test'] }), 'RESPOND: OpenClaw');
+  assert.deepEqual(calls.map(row => row[0]), ['dsh', 'openclaw', 'dsh', 'openclaw', 'dsh', 'dsh', 'dsh', 'dsh', 'openclaw']);
 });
 
 test('agent provider settings are live settings rather than stale restart prompts', () => {

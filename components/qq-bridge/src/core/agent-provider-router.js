@@ -21,12 +21,10 @@ export class AgentProviderRouter {
   provider() { return this.selection().provider; }
 
   requiresDsh(metadata = {}) {
-    return metadata.workMode === 'assistant'
-      || metadata.assistantTaskRequest === true
+    return metadata.assistantTaskRequest === true
       || metadata.assistantParentId != null
       || (Array.isArray(metadata.images) && metadata.images.length > 0)
-      || (Array.isArray(metadata.webReaderUrls) && metadata.webReaderUrls.length > 0)
-      || (Array.isArray(metadata.memberObservations) && metadata.memberObservations.length > 0)
+      || (Array.isArray(metadata.files) && metadata.files.length > 0)
       || metadata.fishNotebookRequest != null
       || metadata.requiresDshCapabilities === true;
   }

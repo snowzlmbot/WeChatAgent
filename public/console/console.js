@@ -37,6 +37,7 @@ const state = {
   names: new Map(),
   status: null,
   chatLoadError: '',
+  chatRetrying: false,
   job: null,
   logs: null,
   loading: false,
@@ -1221,6 +1222,18 @@ async function refreshStatus() {
   if (state.closed || state.shuttingDown) return;
   try {
     state.status = await api('/api/status');
+    // The daemon can become ready after the first page load. Retry the chat
+    // catalog on the next status tick instead of leaving a stale red banner
+    // visible for the lifetime of the console window.
+    if (state.chatLoadError && !state.chatRetrying) {
+      state.chatRetrying = true;
+      try {
+        await loadChats();
+        if (!state.chatLoadError && state.page === 'chats') await renderPage();
+      } finally {
+        state.chatRetrying = false;
+      }
+    }
     if (!state.chatLoadError) $('#connection-error').hidden = true;
     paintStatus();
     if (state.status.activeJob) {

@@ -242,7 +242,33 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       ({ deliveryId, status, error, reason, durationMs, messageId, serverMessageId, receiptSource, submitState, interruption, receiptNote, truncated });
     return { deliveryId, ...pick(result), ...(result.error && !result.status ? { status: 'rejected' } : {}) };
   }
+  async function agentWechatStickerManager(route, body) {
+    const { config } = snapshot();
+    if (config.runtime.sender !== 'agent-wechat') throw fault('当前发送后端不是 Agent WeChat。', 409);
+    if (!agentWechatConsole.tokenConfigured()) throw fault('请先保存 Agent WeChat API token。', 503);
+    const agentConfig = config.agentWechat ?? {};
+    const adapter = new AgentWechatHttpAdapter({
+      baseUrl: agentConfig.baseUrl,
+      accountId: agentConfig.accountId,
+      token: fs.readFileSync(agentWechatConsole.tokenFile, 'utf8').trim(),
+      stateFile: path.join(root, 'state', 'agent-wechat', 'thread-map.json'),
+      stickerMetadataFile: path.join(root, 'state', 'agent-wechat', 'sticker-metadata.json'),
+      fetchImpl,
+    });
+    if (route === '') return adapter.listStickers();
+    if (route.startsWith('/image')) {
+      const query = new URLSearchParams(route.slice('/image'.length));
+      return adapter.getStickerPreview(query.get('id'), { animated: query.get('animated') === '1' });
+    }
+    if (!isRecord(body)) throw fault('表情操作参数无效。', 400);
+    if (route === '/import') return adapter.importSticker(body);
+    if (route === '/edit') return adapter.editSticker(body);
+    if (route === '/delete') return adapter.deleteSticker(body);
+    throw fault('表情操作不存在。', 404);
+  }
+
   async function stickerManager(route,body) {
+    if (snapshot().config.runtime.sender === 'agent-wechat') return agentWechatStickerManager(route, body);
     const {config}=snapshot(),io=optionalJson(path.join(root,'state','wechat-io-config.json'));
     if(!io.reader_token)throw fault('请先连接微信并启动读取服务，再管理表情包。',503);
     let response;
@@ -629,7 +655,13 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
         const image = await agentWechatConsole.loginQr(accountId, operationId);
         return reply(200, { imageBase64: image.toString('base64') });
       }
-      if(req.method==='GET'&&route==='/api/sticker-pool')return reply(200,await reader('/api/v1/stickers/pool-status'));
+      if(req.method==='GET'&&route==='/api/sticker-pool'){
+        if(snapshot().config.runtime.sender==='agent-wechat'){
+          const pool=await agentWechatStickerManager('',undefined);
+          return reply(200,{count:pool.count,waiting:0,legacyWaiting:0,review:'native',lastReview:null,limit:pool.limit,scope:pool.scope,revision:pool.revision});
+        }
+        return reply(200,await reader('/api/v1/stickers/pool-status'));
+      }
       if(req.method==='GET'&&route==='/api/sticker-manager')return reply(200,await stickerManager(''));
       if(req.method==='GET'&&route==='/api/sticker-manager/image'){
         const id=url.searchParams.get('id'),scope=url.searchParams.get('scope');
