@@ -929,9 +929,13 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
         if (Object.values(config.ports).includes(boundPort) || Number(new URL(config.hook.baseUrl).port || 80) === boundPort) throw fault('服务端口不能与当前控制台端口重复。');
         backup(configFile); atomic(configFile, config);
         const agentTransportChanged=previous.config.runtime.sender==='agent-wechat'&&config.runtime.sender==='agent-wechat'&&JSON.stringify(previous.config.agentWechat)!==JSON.stringify(config.agentWechat);
-        const agentProviderChanged=(previous.config.agent?.provider??'dsh')!==(config.agent?.provider??'dsh')||JSON.stringify(previous.config.agent?.openclaw)!==JSON.stringify(config.agent?.openclaw);
         const dshConfigChanged=JSON.stringify(previous.config.dsh)!==JSON.stringify(config.dsh)||previous.config.ports.dshPlugin!==config.ports.dshPlugin;
-        if(JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config))||agentTransportChanged||agentProviderChanged)markPending(dshConfigChanged);
+        // agent.provider and its OpenClaw endpoint are read by the bridge per
+        // message, so switching the text agent is live. Only transport changes
+        // (or actual restart-bound settings) leave a pending state.
+        const restartBoundChanged=JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config))||agentTransportChanged;
+        if(restartBoundChanged) markPending(dshConfigChanged);
+        else atomic(preferenceFile, { ...optionalJson(preferenceFile), pendingApply: false, ...(dshConfigChanged ? {} : { dshRestartRequired: false }) });
         return reply(200, { ...snapshot(), ...optionalJson(preferenceFile) });
       }
       if(route==='/api/assistant-feedback')return reply(200,saveFeedback(root,body));

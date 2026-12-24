@@ -32,13 +32,20 @@ export const LIVE_WECHAT_SECTIONS = [
   'memeLibrary',
   'assistant',
 ];
+// The selected text agent is consumed by the bridge on every turn. Changing
+// it (or its OpenClaw endpoint/agent id) therefore does not require a service
+// restart; transport changes remain restart-bound.
+export const LIVE_AGENT_PATHS = ['agent'];
 export const requiresRestart = path =>
-  path !== 'input.paused' && !LIVE_WECHAT_SECTIONS.some(section => path === 'wechat.' + section || path.startsWith('wechat.' + section + '.'));
+  path !== 'input.paused'
+  && !LIVE_AGENT_PATHS.some(section => path === section || path.startsWith(section + '.'))
+  && !LIVE_WECHAT_SECTIONS.some(section => path === 'wechat.' + section || path.startsWith('wechat.' + section + '.'));
 const valueAtPath = (object, path) => path.split('.').reduce((value, key) => value?.[key], object);
 export const hasPendingRestart = (path, saved, draft) =>
   requiresRestart(path) && JSON.stringify(valueAtPath(saved, path)) !== JSON.stringify(valueAtPath(draft, path));
 export function withoutLiveSettings(config) {
   const copy = structuredClone(config);
+  delete copy.agent;
   for (const section of LIVE_WECHAT_SECTIONS) delete copy.wechat?.[section];
   // Pausing foreground input applies to the next desktop operation without a restart.
   if (copy.input) {

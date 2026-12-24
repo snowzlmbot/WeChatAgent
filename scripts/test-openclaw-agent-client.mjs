@@ -47,3 +47,21 @@ test('OpenClaw URL and endpoint errors stay explicit', async t => {
   assert.equal((await client.connectionHealth()).ready, false);
   await assert.rejects(client.followup('wechat:private:1', 'hello'), error => error.status === 503 && error.code === 'gateway_unavailable');
 });
+
+test('OpenClaw keeps the persona as system context and appends image limitations to the user turn', async t => {
+  const requests = [];
+  const baseUrl = await serverFor(t, async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    if (req.url === '/v1/chat/completions') requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'openclaw/default' }] }));
+    return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'RESPOND: ok' } }] }));
+  });
+  const client = new OpenClawAgentClient({ baseUrl, token: 'fixture-openclaw-token-1234567890' });
+  await client.followup('wechat:private:2', 'describe the attachment', { persona: '简短、温和。', images: [{ id: 'img-1' }] });
+  const body = requests.at(-1);
+  assert.equal(body.messages[0].role, 'system');
+  assert.match(body.messages[0].content, /简短、温和/);
+  assert.equal(body.messages.at(-1).role, 'user');
+  assert.match(body.messages.at(-1).content, /附件状态：图片附件/);
+});

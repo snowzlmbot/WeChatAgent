@@ -15,6 +15,8 @@ import {DshConnectionGuard} from './core/dsh-connection.js';
 import { SocialEngine,assistantChatRequest } from './core/social-engine.js';
 import { DshPluginClient } from './dsh/plugin-client.js';
 import { OpenClawAgentClient } from './openclaw/openclaw-agent-client.js';
+import { AgentProviderRouter } from './core/agent-provider-router.js';
+import { WebSearch } from './core/web-search.js';
 import { buildConversationKey } from './core/conversation-key.js';
 import { selectRoleText } from './role-card.js';
 import { socialPersona } from './core/social-persona.js';
@@ -49,22 +51,59 @@ const historyArchive={backfill:(...args)=>historyStore.backfill(...args),append:
 }};
 const buffer = new MessageBuffer(path.resolve(root, config.message_buffer?.path ?? 'state/social-messages.json'),
   { maxPerChat: config.message_buffer?.max_messages_per_chat ?? 300,archive:historyArchive });
-const agentProvider = config.agent?.provider ?? 'dsh';
-const plugin = agentProvider === 'openclaw'
-  ? new OpenClawAgentClient({
-      ...config.agent.openclaw,
-      token: fs.readFileSync(config.agent.openclaw.tokenFile, 'utf8').trim(),
-    }, log)
-  : new DshPluginClient({...config.dsh_plugin,feedback:new AssistantFeedback({root:path.resolve(config.project_root??(config.search_policy_file?path.dirname(path.dirname(config.search_policy_file)):path.resolve(root,'../..')))})}, log);
+const dshPlugin = new DshPluginClient({...config.dsh_plugin,feedback:new AssistantFeedback({root:path.resolve(config.project_root??(config.search_policy_file?path.dirname(path.dirname(config.search_policy_file)):path.resolve(root,'../..')))})}, log);
+const openClawClient = settings => {
+  const tokenFile = path.join(historyRoot, 'state', 'openclaw', 'gateway-token.txt');
+  const token = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '';
+  if (!token) return {
+    connectionHealth: async () => ({ ready: false, instanceId: 'openclaw-unconfigured', provider: 'openclaw', agentId: settings.agentId ?? 'default' }),
+    followup: async () => { throw Object.assign(new Error('OPENCLAW_TOKEN_MISSING'), { code: 'OPENCLAW_TOKEN_MISSING' }); },
+  };
+  return new OpenClawAgentClient({ ...settings, token }, log);
+};
+const providerRouter = new AgentProviderRouter({
+  // Read on every turn so changing agent.provider takes effect without
+  // recycling the WeChat bridge or dropping the SSE connection.
+  readConfig: () => {
+    try { return JSON.parse(fs.readFileSync(path.join(historyRoot, 'config', 'wechatagent.json'), 'utf8').replace(/^\uFEFF/, '')); }
+    catch { return config; }
+  },
+  dshClient: dshPlugin,
+  createOpenClawClient: openClawClient,
+});
+const nativeWebSearch = new WebSearch({
+  configFile: path.join(historyRoot, 'config', 'wechatagent.json'),
+  stateFile: path.join(historyRoot, 'state', 'search', 'state.json'),
+  policyFor: key => searchPolicy(JSON.parse(fs.readFileSync(path.join(historyRoot, 'config', 'wechatagent.json'), 'utf8').replace(/^\uFEFF/, '')).wechat, key),
+  log,
+});
+const plugin = {
+  connectionHealth: options => providerRouter.connectionHealth(options),
+  searchReady: (...args) => providerRouter.capability('searchReady', ...args),
+  modelSearchReady: (...args) => providerRouter.provider() === 'dsh' && providerRouter.capability('modelSearchReady', ...args),
+  controllerReady: (...args) => providerRouter.capability('controllerReady', ...args),
+  assistantTask: (...args) => providerRouter.capability('assistantTask', ...args),
+  maintainContext: (...args) => providerRouter.capability('maintainContext', ...args),
+  recognizeVoice: (...args) => providerRouter.capability('recognizeVoice', ...args),
+  followup: (...args) => providerRouter.followup(...args),
+};
 import {assistantSenderAllowed,assistantGroupChatAllowed,verifiedAssistantSender} from '../../../packages/dsh-social-bridge-plugin/assistant-policy.mjs';
 import {conversationMode,conversationWorkMode} from '../../../packages/dsh-social-bridge-plugin/conversation-policy.mjs';
 const workModeFor=key=>conversationWorkMode(config.search_policy_file?JSON.parse(fs.readFileSync(config.search_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat,key);
 const modeFor=key=>conversationMode(config.search_policy_file?JSON.parse(fs.readFileSync(config.search_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat,key);
 const searchPolicyFor=key=>searchPolicy(config.search_policy_file?JSON.parse(fs.readFileSync(config.search_policy_file,'utf8').replace(/^\uFEFF/,'' )).wechat:wechat,key);
-const searchStateFor=async message=>{
+const searchStateFor=async (message, rows = [message], batchId = 'openclaw-search')=>{
   const key=buildConversationKey(message.platform,message.kind,message.conversation_id);
   if(!searchPolicyFor(key).enabled)return null;
-  return await plugin.modelSearchReady()?{status:'model'}:{status:'unavailable',message:'联网搜索已开启，但 DSH 网页搜索拓展未就绪，请在本机完整退出 DSH 后重新启动。'};
+  if(await plugin.modelSearchReady())return {status:'model'};
+  if(providerRouter.provider()==='openclaw'){
+    try{
+      const result=await nativeWebSearch.prepare(key,rows,batchId);
+      if(result?.status==='ready')return {status:'ready',id:result.id,context:result.context};
+      return {status:result?.status??'unavailable',message:result?.message??'OpenClaw 模式的联网搜索未取得资料。'};
+    }catch(error){return {status:'failed',message:'OpenClaw 模式的联网搜索失败：'+(error?.message??'未知错误')};}
+  }
+  return {status:'unavailable',message:'联网搜索已开启，但 DSH 网页搜索拓展未就绪，请在本机完整退出 DSH 后重新启动。'};
 };
 const adapter = wechat.adapter === 'agent-wechat'
   ? new AgentWechatHttpAdapter({

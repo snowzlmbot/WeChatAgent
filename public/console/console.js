@@ -992,7 +992,7 @@ function agentWechatCard() {
   const operation = state.agentWechatOperation;
   const qr = state.agentWechatQr;
   return '<section class="card agent-wechat-setup">'
-    + header('Agent WeChat 连接', '连接跨平台 Agent WeChat daemon。WeChatAgent 复用现有 DSH 插件处理聊天与任务。', '<span class="status-tag ' + (status.ok ? 'ok' : 'warn') + '">' + (status.ok ? '在线' : '待连接') + '</span>', 'plug')
+    + header('Agent WeChat 连接', '连接跨平台 Agent WeChat daemon。WeChatAgent 管理微信收发；文本 agent 可在 DSH 与 OpenClaw 之间运行时切换。', '<span class="status-tag ' + (status.ok ? 'ok' : 'warn') + '">' + (status.ok ? '在线' : '待连接') + '</span>', 'plug')
     + '<div class="form-grid">'
     + field('Agent WeChat API 地址', 'agentWechat.baseUrl', { full: true, placeholder: 'http://127.0.0.1:6174', help: '本机 daemon 使用 loopback HTTP；远程 daemon 使用 HTTPS。' })
     + field('Agent WeChat 账号 ID', 'agentWechat.accountId', { full: true, placeholder: '登录成功后自动填入', help: '首次登录可留空，应用会创建 primary 账号。' })
@@ -1019,7 +1019,7 @@ function openclawAgentCard() {
     + (status.configured ? '已有 token；留空保留原值' : '粘贴 OpenClaw Gateway token')
     + '"><small>Token 保存在本机权限受限的独立文件中。OpenClaw agent 使用 Gateway 本身配置的工具与权限。</small></div>'
     + '<div class="button-row space-top"><button class="button" data-openclaw="save-token">保存 OpenClaw token</button><button class="button" data-openclaw="check">检查 OpenClaw agent</button></div>'
-    + '<p class="subtle">OpenClaw 通过 Agent-target Chat Completions API 回复文本；微信媒体理解、语音识别及 DSH 任务控制仍走 DSH 集成。</p></section>';
+    + '<p class="subtle">OpenClaw 通过 Agent-target Chat Completions API 回复普通文本；图片、语音、联网搜索与助手任务继续由 DSH 能力宿主处理，切换 provider 后无需重启桥接服务。</p></section>';
 }
 function readerConfigurationCard() {
   if (state.draft?.runtime?.sender === 'agent-wechat') return agentWechatCard();
