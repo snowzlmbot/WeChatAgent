@@ -12,7 +12,7 @@
     "console": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-desktop.ps1",
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:build:portable": "node scripts/build-portable-desktop.mjs",
-    "test:portable-runtime": "node scripts/test-portable-runtime.mjs",
+    "test:portable-runtime": "node scripts/portable-runtime-smoke.mjs",
     "installer:runtime": "node scripts/prepare-installer-runtime.mjs",
     "installer:build": "node scripts/build-installer.mjs",
     "console:web": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-console.ps1",

@@ -42,13 +42,13 @@ jobs:
       - name: Run service runtime smoke on macOS
         if: matrix.kind == 'macos'
         run: >-
-          node scripts/test-portable-runtime.mjs
+          node scripts/portable-runtime-smoke.mjs
           release/portable/mac-arm64/WeChatAgent.app/Contents/Resources/project
           release/portable/mac-arm64/WeChatAgent.app/Contents/Resources/agent-wechat-cli
       - name: Launch packaged desktop on macOS
         if: matrix.kind == 'macos'
         run: >-
-          node scripts/test-portable-desktop.mjs
+          node scripts/portable-desktop-smoke.mjs
           release/portable/mac-arm64/WeChatAgent.app/Contents/MacOS/WeChatAgent
           "$RUNNER_TEMP/wechatagent-desktop-data"
       - name: Extract AppImage and run service runtime smoke on Linux
@@ -61,8 +61,8 @@ jobs:
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
           PROJECT=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/project/deployment.json' -print -quit)
           CLI=$(find "$RUNNER_TEMP/squashfs-root" -path '*/resources/agent-wechat-cli/scripts/native-runtime.mjs' -print -quit)
-          node scripts/test-portable-runtime.mjs "$(dirname "$PROJECT")" "$(dirname "$(dirname "$CLI")")"
-          APPDIR="$RUNNER_TEMP/squashfs-root" xvfb-run -a node scripts/test-portable-desktop.mjs "$RUNNER_TEMP/squashfs-root/AppRun" "$RUNNER_TEMP/wechatagent-desktop-data" --no-sandbox
+          node scripts/portable-runtime-smoke.mjs "$(dirname "$PROJECT")" "$(dirname "$(dirname "$CLI")")"
+          APPDIR="$RUNNER_TEMP/squashfs-root" xvfb-run -a node scripts/portable-desktop-smoke.mjs "$RUNNER_TEMP/squashfs-root/AppRun" "$RUNNER_TEMP/wechatagent-desktop-data" --no-sandbox
       - name: Extract Windows ZIP and run service runtime smoke
         if: matrix.kind == 'windows'
         shell: pwsh
@@ -73,10 +73,10 @@ jobs:
           $projectFile = Get-ChildItem $extract -Filter deployment.json -Recurse | Where-Object { $_.Directory.Name -eq 'project' } | Select-Object -First 1
           $runtimeFile = Get-ChildItem $extract -Filter native-runtime.mjs -Recurse | Select-Object -First 1
           if (-not $projectFile -or -not $runtimeFile) { throw 'Portable project or Agent WeChat CLI was not packaged' }
-          node scripts/test-portable-runtime.mjs $projectFile.Directory.FullName (Split-Path (Split-Path $runtimeFile.FullName))
+          node scripts/portable-runtime-smoke.mjs $projectFile.Directory.FullName (Split-Path (Split-Path $runtimeFile.FullName))
           $desktop = Get-ChildItem $extract -Filter WeChatAgent.exe -File -Recurse | Select-Object -First 1
           if (-not $desktop) { throw 'Packaged WeChatAgent executable was not found' }
-          node scripts/test-portable-desktop.mjs $desktop.FullName (Join-Path $env:RUNNER_TEMP 'wechatagent-desktop-data')
+          node scripts/portable-desktop-smoke.mjs $desktop.FullName (Join-Path $env:RUNNER_TEMP 'wechatagent-desktop-data')
       - uses: actions/upload-artifact@v4
         with:
           name: wechatagent-${{ runner.os }}-${{ runner.arch }}

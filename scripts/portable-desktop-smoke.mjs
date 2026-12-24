@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const [executableArg, dataHomeArg, ...flags] = process.argv.slice(2);
-if (!executableArg || !dataHomeArg) throw new Error('Usage: node scripts/test-portable-desktop.mjs ELECTRON_EXECUTABLE DATA_HOME [--no-sandbox]');
+if (!executableArg || !dataHomeArg) throw new Error('Usage: node scripts/portable-desktop-smoke.mjs ELECTRON_EXECUTABLE DATA_HOME [--no-sandbox]');
 const executable = path.resolve(executableArg);
 const requestedDataHome = path.resolve(dataHomeArg);
 if (!fs.existsSync(executable)) throw new Error('Packaged desktop executable was not found');

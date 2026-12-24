@@ -147,7 +147,7 @@ export class FileTransfers {
     const response=await fetchImpl(base.origin+'/api/v1/files/'+id+'?conversationKey='+encodeURIComponent(key)+'&senderWxid='+encodeURIComponent(sender),{headers:{Authorization:'Bearer '+io.reader_token},redirect:'error',signal});
     if(!response.ok)throw fault('FILE_READER_UNAVAILABLE');const data=await response.json();if(data.status!=='ready')return {status:data.status,message:String(data.message??'文件尚未准备好。').slice(0,300)};
     if(data.id!==id||data.conversationKey!==key||data.senderWxid!==sender||!safeFileName(data.name)||!fileId(data.sha256)||!/^[a-f0-9]{32}$/.test(data.md5??'')||!Number.isSafeInteger(data.size)||data.size<0||data.size>FILE_LIMIT)throw fault('FILE_BINDING_INVALID');
-    const accountScope=this.account(),accountRoot=fs.realpathSync(data.accountRoot),source=fs.realpathSync(data.path);noLinks(accountRoot,data.path);
+    const accountScope=this.account(),accountRootPath=path.resolve(data.accountRoot),sourcePath=path.resolve(data.path);noLinks(accountRootPath,sourcePath);const accountRoot=fs.realpathSync(accountRootPath),source=fs.realpathSync(sourcePath);if(!inside(accountRoot,source))throw fault('FILE_BINDING_INVALID');
     if(!['msg/file','FileStorage/File'].some(folder=>inside(path.join(accountRoot,folder),source)))throw fault('FILE_BINDING_INVALID');
     const basePath=fs.realpathSync(cwd),relative=path.join('.wechatagent-files','incoming',digest(accountScope).slice(0,16),digest(key).slice(0,16),digest(sender).slice(0,16),id,data.name),destination=path.join(basePath,relative);noLinks(basePath,destination);
     fs.mkdirSync(path.dirname(destination),{recursive:true});const temporary=destination+'.partial';noLinks(basePath,temporary);const hash=crypto.createHash('sha256');let size=0;

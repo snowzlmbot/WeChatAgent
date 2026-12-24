@@ -5,8 +5,8 @@ import path from 'node:path';
 import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 
-const projectDirectory = path.resolve(process.argv[2] ?? '');
-const cliRoot = path.resolve(process.argv[3] ?? '');
+const projectDirectory = path.resolve(process.argv[2] ?? 'release/portable-project');
+const cliRoot = path.resolve(process.argv[3] ?? 'node_modules/@agent-wechat/cli');
 if (!fs.existsSync(path.join(projectDirectory, 'deployment.json'))) throw new Error('Portable project template not found');
 if (!fs.existsSync(path.join(cliRoot, 'scripts/native-runtime.mjs'))) throw new Error('Bundled Agent WeChat CLI not found');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wechatagent-portable-runtime-'));
