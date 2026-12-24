@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,6 +9,7 @@ import {
   AgentWechatHttpAdapter,
   agentWechatFileId,
   agentWechatImageId,
+  agentWechatStickerId,
   agentWechatVoiceId,
   onebotId,
 } from '../components/qq-bridge/src/adapters/wechat/agent-wechat-http-adapter.js';
@@ -514,4 +516,114 @@ test('listThreads refuses deterministic numeric ID collisions without saving a p
   assert.equal(onebotId('collision-fixture-30243'), 1199735732);
   await assert.rejects(adapter.listThreads(), /AGENT_WECHAT_THREAD_ID_COLLISION/);
   assert.equal(fs.existsSync(stateFile), false);
+});
+
+test('Agent WeChat lists Saved and added-pack stickers with account-scoped IDs and persists labels', async t => {
+  const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
+  const f = await fixture(t, async (request, response) => {
+    if (request.url === '/v1/accounts/account-1/custom-stickers') return json(response, 200, {
+      items: [{ id: 'saved-1', caption: '官方微笑', original: null }], revision: 'etag-1', freshness: 'profile',
+    });
+    if (request.url === '/v1/accounts/account-1/sticker-packs?membership=added') return json(response, 200, {
+      items: [{ id: 'pack-1', membership: 'added' }], nextCursor: null, coverage: 'account_added',
+    });
+    if (request.url === '/v1/accounts/account-1/sticker-packs/pack-1/stickers?language=default') return json(response, 200, {
+      packId: 'pack-1', items: [{ id: 'pack-sticker-1', caption: '鼓掌' }],
+    });
+    return json(response, 404, {});
+  });
+  const adapter = f.adapter({ stickerMetadataFile: metadataFile });
+  const pool = await adapter.listStickers();
+  assert.equal(pool.scope, crypto.createHash('sha256').update('account-1').digest('hex'));
+  assert.equal(pool.revision, 'etag-1');
+  assert.deepEqual(Object.keys(pool), ['scope', 'revision', 'items', 'count', 'limit', 'waiting']);
+  assert.equal(pool.count, 1);
+  const choices = await adapter.stickerChoices({ kind: 'private', target: '1', query: '鼓掌' });
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].id, agentWechatStickerId('account-1', 'pack', 'pack-sticker-1', 'pack-1'));
+  await adapter.saveStickerLabels({ kind: 'private', target: '1', labels: [{
+    id: pool.items[0].id, description: '笑脸', tags: ['问候'],
+  }] });
+  assert.deepEqual(await adapter.stickerLabels({ kind: 'private', target: '1', ids: [pool.items[0].id] }), [{
+    id: pool.items[0].id, description: '笑脸', tags: ['问候'],
+  }]);
+  assert.equal(JSON.parse(fs.readFileSync(metadataFile, 'utf8')).accountId, 'account-1');
+});
+
+test('Agent WeChat previews a Saved sticker through its media ID when list items omit original', async t => {
+  const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
+  const f = await fixture(t, async (request, response) => {
+    if (request.url === '/v1/accounts/account-1/custom-stickers') return json(response, 200, {
+      items: [{ id: 'saved-1', caption: '微笑', original: null }], revision: 'etag-1', freshness: 'profile',
+    });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sticker-downloads') return json(response, 202, { id: 'download-1', state: 'available' });
+    if (request.url === '/v1/accounts/account-1/custom-stickers/saved-1') return json(response, 200, {
+      id: 'saved-1', caption: '微笑', original: { id: 'asset-1', contentType: 'image/png', contentUrl: null },
+    });
+    if (request.url === '/v1/accounts/account-1/media/asset-1/content') {
+      response.writeHead(200, { 'content-type': 'image/png' }); response.end(Buffer.from('png-fixture')); return;
+    }
+    return json(response, 404, {});
+  });
+  const adapter = f.adapter({ metadataFile });
+  const pool = await adapter.listStickers({ metadataFile });
+  const preview = await adapter.getStickerPreview(pool.items[0].id, { metadataFile });
+  assert.deepEqual(preview, { mime: 'image/png', base64: Buffer.from('png-fixture').toString('base64') });
+});
+
+test('Agent WeChat sends a native Saved sticker and polls the media job without resubmitting', async t => {
+  const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
+  const requests = [];
+  const f = await fixture(t, async (request, response) => {
+    requests.push(request.url);
+    if (request.url === '/v1/accounts/account-1/threads?limit=200') return json(response, 200, {
+      items: [{ id: 'direct-1', accountId: 'account-1', kind: 'direct', displayName: 'Alice' }], nextCursor: null,
+    });
+    if (request.url === '/v1/accounts/account-1/custom-stickers') return json(response, 200, {
+      items: [{ id: 'saved-1', caption: '微笑', original: null }], revision: 'etag-1', freshness: 'profile',
+    });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sticker-downloads') return json(response, 202, { id: 'download-1', state: 'available' });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sends') {
+      const chunks = []; for await (const chunk of request) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assert.deepEqual(body, { kind: 'sticker', threadId: 'direct-1', source: { kind: 'saved', stickerId: 'saved-1' } });
+      assert.equal(request.headers['idempotency-key'], 'sticker-delivery-1');
+      return json(response, 202, { id: 'job-1', state: 'queued', kind: 'sticker_send' });
+    }
+    if (request.url === '/v1/accounts/account-1/media-jobs/job-1') return json(response, 200, { id: 'job-1', state: 'accepted', kind: 'sticker_send' });
+    return json(response, 404, {});
+  });
+  const adapter = f.adapter({ metadataFile });
+  const threads = await adapter.listThreads();
+  const pool = await adapter.listStickers({ metadataFile });
+  const result = await adapter.sendSticker({ kind: 'private', target: String(threads[0].id), id: pool.items[0].id, deliveryId: 'sticker-delivery-1' });
+  assert.equal(result.delivered, 'confirmed');
+  assert.equal(requests.filter(url => url.endsWith('/sends')).length, 1);
+  const receipt = await adapter.sendSticker({ kind: 'private', target: String(threads[0].id), id: pool.items[0].id, deliveryId: 'sticker-delivery-1', receiptOnly: true });
+  assert.equal(receipt.delivered, 'unconfirmed');
+});
+
+test('Agent WeChat imports, edits and deletes a Saved sticker through the official media APIs', async t => {
+  const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
+  let saved = false;
+  const f = await fixture(t, async (request, response) => {
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/uploads') { for await (const _chunk of request) {} return json(response, 201, { id: 'upload-1', sha256: crypto.createHash('sha256').update('source').digest('hex') }); }
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sticker-preparations') return json(response, 202, { id: 'prep-1', state: 'queued' });
+    if (request.url === '/v1/accounts/account-1/sticker-preparations/prep-1') return json(response, 200, { id: 'prep-1', state: 'available' });
+    if (request.method === 'GET' && request.url === '/v1/accounts/account-1/custom-stickers') return json(response, 200, {
+      items: saved ? [{ id: 'saved-imported', caption: null, original: null }] : [], revision: saved ? 'etag-2' : 'etag-1', freshness: 'profile',
+    });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/custom-stickers') { for await (const _chunk of request) {} return json(response, 202, { id: 'save-1', state: 'queued' }); }
+    if (request.url === '/v1/accounts/account-1/media-jobs/save-1') { saved = true; return json(response, 200, { id: 'save-1', state: 'available', result: { revision: 'etag-2' } }); }
+    if (request.method === 'DELETE' && request.url.includes('/custom-stickers/')) { saved = false; return json(response, 200, { id: 'delete-1', state: 'available' }); }
+    return json(response, 404, {});
+  });
+  const adapter = f.adapter({ metadataFile });
+  const imported = await adapter.importSticker({ name: 'wave.png', description: '挥手', tags: ['问候'], base64: Buffer.from('source').toString('base64'), metadataFile });
+  assert.equal(imported.items.length, 1);
+  assert.equal(imported.items[0].description, '挥手');
+  const edited = await adapter.editSticker({ id: imported.items[0].id, name: '挥手', description: '挥手欢迎', tags: ['欢迎'], revision: imported.revision, metadataFile });
+  assert.equal(edited.items[0].description, '挥手欢迎');
+  const deleted = await adapter.deleteSticker({ id: imported.items[0].id, revision: edited.revision, metadataFile });
+  assert.equal(deleted.items.length, 0);
 });
