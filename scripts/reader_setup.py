@@ -107,10 +107,13 @@ def verify_database(account, key):
     if not message.is_file() or not contact.is_file():
         raise SetupError('READER_DATABASE_MISSING')
     # A mirrored profile ships already-derived page keys; verify_database must
-    # accept that mode instead of insisting on a passphrase derivation.
+    # accept that mode instead of insisting on a passphrase derivation. The keys
+    # file is bound to one account, so it is only consulted for that account.
+    account_binding = pathlib.Path(account).name
     page_keys = nt.load_profile_page_keys(str(ROOT / 'state' / 'agent-wechat' / 'hub'
-                                               / 'accounts' / 'primary' / 'agent' / 'profile-keys.json'))
-    message_page_key = nt.page_key_for(page_keys, str(message))
+                                               / 'accounts' / 'primary' / 'agent' / 'profile-keys.json'),
+                                           account_binding)
+    message_page_key = nt.page_key_for(page_keys, str(message), account_binding)
     if not message_page_key and (not re.fullmatch(r'[0-9a-fA-F]{64}', key)
                                  or nt.verify_passphrase_native(key, str(message)) is not True):
         raise SetupError('READER_KEY_INVALID')
@@ -122,7 +125,7 @@ def verify_database(account, key):
             except (RuntimeError, ImportError, OSError):
                 raise SetupError('READER_DEPENDENCY_MISSING') from None
             if message_page_key:
-                contact_key, salt = nt.page_key_for(page_keys, str(contact)), ''
+                contact_key, salt = nt.page_key_for(page_keys, str(contact), account_binding), ''
             else:
                 contact_key, salt = nt.derive_database_key(str(contact), '', '', key)
             if not nt.load_contact_names(str(contact), contact_key, salt):

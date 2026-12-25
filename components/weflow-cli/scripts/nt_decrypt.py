@@ -198,7 +198,24 @@ def connect_message_shards_detailed(db_path, key_hex, salt_hex, passphrase=''):
             failures.append({'name': os.path.basename(shard), 'reason': failure_reason})
     return pairs, failures
 
-def load_profile_page_keys(keys_file):
+def read_profile_keys(keys_file):
+    """Parsed profile-keys.json, or None when missing, malformed or not an object."""
+    try:
+        with open(keys_file, 'r', encoding='utf-8-sig') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def profile_key_binding(keys_file):
+    """The account fingerprint a profile-keys.json was derived for, or ''."""
+    data = read_profile_keys(keys_file)
+    binding = data.get('accountBinding') if data else None
+    return binding if isinstance(binding, str) else ''
+
+
+def load_profile_page_keys(keys_file, account_binding=None):
     """Read a WeChat profile-keys.json into {relativePath: page_key_hex}.
 
     The file lists one already-derived SQLCipher page key per database. These
@@ -206,17 +223,24 @@ def load_profile_page_keys(keys_file):
     PBKDF2 pass and no extra salt concatenation, so they take a different path
     from the shared-passphrase installs handled above.
 
+    One keys file belongs to exactly one account, recorded in `accountBinding`.
+    A page key derived for one account does not open another account's database,
+    and offering it there would turn a clean credential failure into a silent
+    cross-account read attempt. Callers that know which account they are opening
+    therefore pass `account_binding` and get {} unless the file matches; `None`
+    skips that check and is only for inspection tooling.
+
     Returns an empty dict for a missing, malformed or unsupported file: a keys
     file that cannot be understood must not abort the caller, it only needs to
     leave the passphrase path in charge.
     """
-    try:
-        with open(keys_file, 'r', encoding='utf-8-sig') as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+    data = read_profile_keys(keys_file)
+    if data is None:
         return {}
-    if not isinstance(data, dict):
-        return {}
+    if account_binding is not None:
+        binding = data.get('accountBinding')
+        if not isinstance(binding, str) or binding != account_binding:
+            return {}
     result = {}
     for item in data.get('databases') or []:
         if not isinstance(item, dict):
@@ -234,17 +258,21 @@ def load_profile_page_keys(keys_file):
         result[relative.replace('\\', '/')] = page_key
     return result
 
-def page_key_for(page_keys, db_path):
+def page_key_for(page_keys, db_path, account_binding=''):
     """The stored page key for `db_path`, or '' when the file is not listed.
 
     Keys are stored as paths relative to the profile's db_storage directory, so
     the lookup is a suffix match on the normalised absolute path. Two-stage
     match (full relative path first, then basename) keeps a shard such as
-    message/message_0.db from being confused with media_0.db.
+    message/message_0.db from being confused with media_0.db. When
+    `account_binding` is given, `db_path` must sit inside that account's
+    directory, so a same-named database under another account never matches.
     """
     if not page_keys:
         return ''
     normalised = str(db_path).replace('\\', '/')
+    if account_binding and ('/' + account_binding + '/') not in normalised:
+        return ''
     for relative, page_key in page_keys.items():
         if normalised.endswith('/' + relative):
             return page_key

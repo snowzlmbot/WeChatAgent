@@ -195,30 +195,67 @@ class Reader:
     # page-key mode needs a class-level default as well.
     page_keys = {}
 
+    def resolve_account(self, configured):
+        """(account_dir, page_keys) for the account whose databases really open.
+
+        WeFlow-config.json records the account the desktop client exported at
+        setup time. That record outlives the account: after a re-login the file
+        still names the old wxid, whose databases are now encrypted under a key
+        this install no longer has, while the mirrored profile carries page keys
+        for the account that is actually online.
+
+        Candidates are tried in order and the first one that authenticates wins:
+
+          1. the configured account, via its own page keys or its passphrase;
+          2. the account named in profile-keys.json's accountBinding, under the
+             mirrored profile directory, via those page keys.
+
+        Raises when neither authenticates: silently reading a stale snapshot
+        would publish old messages as if they were current.
+        """
+        binding = nt.profile_key_binding(str(self.profile_keys_path))
+        candidates = []
+        if configured is not None:
+            candidates.append(pathlib.Path(configured))
+        if binding:
+            for base in (self.root / 'state' / 'agent-wechat' / 'hub' / 'accounts'
+                         / 'primary' / 'profile' / 'xwechat_files',
+                         pathlib.Path.home() / 'Library' / 'Containers'
+                         / 'com.tencent.xinWeChat' / 'Data' / 'Documents' / 'xwechat_files'):
+                candidates.append(base / binding)
+        seen = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key in seen or not (candidate / 'db_storage').is_dir():
+                continue
+            seen.add(key)
+            page_keys = nt.load_profile_page_keys(str(self.profile_keys_path), candidate.name)
+            message_db = candidate / 'db_storage' / 'message' / 'message_0.db'
+            contact_db = candidate / 'db_storage' / 'contact' / 'contact.db'
+            if (page_keys and nt.page_key_for(page_keys, str(message_db), candidate.name)
+                    and nt.page_key_for(page_keys, str(contact_db), candidate.name)):
+                return candidate, page_keys
+            if (not page_keys and self.passphrase
+                    and nt.verify_passphrase_native(self.passphrase, str(message_db)) is True):
+                return candidate, {}
+        raise RuntimeError('Selected account database credential verification failed')
+
     def __init__(self, root=ROOT, metadata_readonly=False):
         self.root = pathlib.Path(root)
         self.settings_file = self.root / 'state' / 'weflow' / 'WeFlow-config.json'
         settings = read_json(self.settings_file)
         selected = local_secret(settings['myWxid'])
         database_root = pathlib.Path(local_secret(settings['dbPath']))
-        self.account = database_root if (database_root / 'db_storage').is_dir() else database_root / selected
-        if not (self.account / 'db_storage').is_dir():
-            raise RuntimeError('Selected account database directory is unavailable')
-        self.message_db = self.account / 'db_storage' / 'message' / 'message_0.db'
-        self.contact_db = self.account / 'db_storage' / 'contact' / 'contact.db'
         self.passphrase = local_secret(settings['decryptKey'])
-        # Two credential models are supported. The passphrase install derives a
-        # per-shard key from the header salt; a mirrored profile ships one
-        # already-derived page key per database and needs no KDF at all. Check
-        # the page keys first, because a page key fed into the passphrase
-        # verifier would be derived twice and always fail.
         self.profile_keys_path = (self.root / 'state' / 'agent-wechat' / 'hub'
                                   / 'accounts' / 'primary' / 'agent' / 'profile-keys.json')
-        self.page_keys = nt.load_profile_page_keys(str(self.profile_keys_path))
-        if not nt.page_key_for(self.page_keys, str(self.message_db)):
-            if nt.verify_passphrase_native(self.passphrase, str(self.message_db)) is not True:
-                raise RuntimeError('Selected account database credential verification failed')
-        self.own_wxid = read_json(self.root / 'state' / 'wechat-io-config.json').get('self_wxid') or clean_account_wxid(selected)
+        configured = database_root if (database_root / 'db_storage').is_dir() else database_root / selected
+        self.account, self.page_keys = self.resolve_account(configured)
+        self.account_binding = self.account.name
+        self.message_db = self.account / 'db_storage' / 'message' / 'message_0.db'
+        self.contact_db = self.account / 'db_storage' / 'contact' / 'contact.db'
+        self.own_wxid = (read_json(self.root / 'state' / 'wechat-io-config.json').get('self_wxid')
+                         or clean_account_wxid(self.account.name))
         self.names = {}
         self.names_lock = threading.Lock()
         self.names_refreshed_at = 0
@@ -257,7 +294,8 @@ class Reader:
 
     def database_key(self, path):
         """(key, salt) for one database: a stored page key first, passphrase second."""
-        page_key = nt.page_key_for(getattr(self, 'page_keys', {}), str(path))
+        page_key = nt.page_key_for(getattr(self, 'page_keys', {}), str(path),
+                                   getattr(self, 'account_binding', ''))
         if page_key:
             return page_key, ''
         return nt.derive_database_key(str(path), '', '', self.passphrase)
