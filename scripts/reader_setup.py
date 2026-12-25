@@ -106,7 +106,13 @@ def verify_database(account, key):
     contact = pathlib.Path(account) / 'db_storage' / 'contact' / 'contact.db'
     if not message.is_file() or not contact.is_file():
         raise SetupError('READER_DATABASE_MISSING')
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', key) or nt.verify_passphrase_native(key, str(message)) is not True:
+    # A mirrored profile ships already-derived page keys; verify_database must
+    # accept that mode instead of insisting on a passphrase derivation.
+    page_keys = nt.load_profile_page_keys(str(ROOT / 'state' / 'agent-wechat' / 'hub'
+                                               / 'accounts' / 'primary' / 'agent' / 'profile-keys.json'))
+    message_page_key = nt.page_key_for(page_keys, str(message))
+    if not message_page_key and (not re.fullmatch(r'[0-9a-fA-F]{64}', key)
+                                 or nt.verify_passphrase_native(key, str(message)) is not True):
         raise SetupError('READER_KEY_INVALID')
     # Read-only queries prove the runtime works as well as the page authentication.
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -115,10 +121,16 @@ def verify_database(account, key):
                 nt.require_sqlcipher()
             except (RuntimeError, ImportError, OSError):
                 raise SetupError('READER_DEPENDENCY_MISSING') from None
-            contact_key, salt = nt.derive_database_key(str(contact), '', '', key)
+            if message_page_key:
+                contact_key, salt = nt.page_key_for(page_keys, str(contact)), ''
+            else:
+                contact_key, salt = nt.derive_database_key(str(contact), '', '', key)
             if not nt.load_contact_names(str(contact), contact_key, salt):
                 raise SetupError('READER_DATABASE_UNREADABLE')
-            pairs, failures = nt.connect_message_shards_detailed(str(message), '', '', key)
+            if message_page_key:
+                pairs, failures = nt.connect_message_shards_with_page_keys(str(message), page_keys)
+            else:
+                pairs, failures = nt.connect_message_shards_detailed(str(message), '', '', key)
             try:
                 if failures or not pairs:
                     raise SetupError('READER_DATABASE_UNREADABLE')

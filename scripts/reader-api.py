@@ -191,6 +191,10 @@ def push_payload(talker, message, names, own_wxid, identity=None):
 
 
 class Reader:
+    # Fixture instances are built with __new__, bypassing __init__, so the
+    # page-key mode needs a class-level default as well.
+    page_keys = {}
+
     def __init__(self, root=ROOT, metadata_readonly=False):
         self.root = pathlib.Path(root)
         self.settings_file = self.root / 'state' / 'weflow' / 'WeFlow-config.json'
@@ -203,8 +207,17 @@ class Reader:
         self.message_db = self.account / 'db_storage' / 'message' / 'message_0.db'
         self.contact_db = self.account / 'db_storage' / 'contact' / 'contact.db'
         self.passphrase = local_secret(settings['decryptKey'])
-        if nt.verify_passphrase_native(self.passphrase, str(self.message_db)) is not True:
-            raise RuntimeError('Selected account database credential verification failed')
+        # Two credential models are supported. The passphrase install derives a
+        # per-shard key from the header salt; a mirrored profile ships one
+        # already-derived page key per database and needs no KDF at all. Check
+        # the page keys first, because a page key fed into the passphrase
+        # verifier would be derived twice and always fail.
+        self.profile_keys_path = (self.root / 'state' / 'agent-wechat' / 'hub'
+                                  / 'accounts' / 'primary' / 'agent' / 'profile-keys.json')
+        self.page_keys = nt.load_profile_page_keys(str(self.profile_keys_path))
+        if not nt.page_key_for(self.page_keys, str(self.message_db)):
+            if nt.verify_passphrase_native(self.passphrase, str(self.message_db)) is not True:
+                raise RuntimeError('Selected account database credential verification failed')
         self.own_wxid = read_json(self.root / 'state' / 'wechat-io-config.json').get('self_wxid') or clean_account_wxid(selected)
         self.names = {}
         self.names_lock = threading.Lock()
@@ -242,11 +255,18 @@ class Reader:
         for connection in connections:
             connection.close()
 
+    def database_key(self, path):
+        """(key, salt) for one database: a stored page key first, passphrase second."""
+        page_key = nt.page_key_for(getattr(self, 'page_keys', {}), str(path))
+        if page_key:
+            return page_key, ''
+        return nt.derive_database_key(str(path), '', '', self.passphrase)
+
     def refresh_names(self, max_age=0):
         with self.names_lock:
             if max_age and time.monotonic() - self.names_refreshed_at < max_age:
                 return
-            key, salt = nt.derive_database_key(str(self.contact_db), '', '', self.passphrase)
+            key, salt = self.database_key(self.contact_db)
             names = nt.load_contact_names(str(self.contact_db), key, salt)
             retained_names = not names
             if not names:
@@ -278,7 +298,7 @@ class Reader:
                 continue
             connection = None
             try:
-                key, salt = nt.derive_database_key(str(file), '', '', self.passphrase)
+                key, salt = self.database_key(file)
                 connection, cursor = nt.connect_nt_db(str(file), key, salt)
                 cursor.execute('PRAGMA query_only=ON')
                 cursor.execute('PRAGMA busy_timeout=2000')
@@ -369,7 +389,10 @@ class Reader:
         return contacts
 
     def open_messages(self):
-        pairs, failures = nt.connect_message_shards_detailed(str(self.message_db), '', '', self.passphrase)
+        if getattr(self, 'page_keys', {}):
+            pairs, failures = nt.connect_message_shards_with_page_keys(str(self.message_db), self.page_keys)
+        else:
+            pairs, failures = nt.connect_message_shards_detailed(str(self.message_db), '', '', self.passphrase)
         if failures or not pairs:
             for _, connection in pairs:
                 connection.close()
@@ -458,7 +481,7 @@ class Reader:
             for row in candidates:
                 try:
                     raw = load_voice_blob(self.account, {'talker': talker, 'localId': row['localId'],
-                                                        'passphrase': self.passphrase}, nt, deadline=deadline)
+                                                        'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt, deadline=deadline)
                     if silk_frame_digest(raw) == digest:
                         matching.append(row)
                 except RuntimeError:
@@ -522,7 +545,7 @@ class Reader:
             for row in candidates:
                 try:
                     raw = load_voice_blob(self.account, {'talker': talker, 'localId': row['localId'],
-                                                        'passphrase': self.passphrase}, nt, deadline=deadline)
+                                                        'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt, deadline=deadline)
                     pcm = self.decode_voice_pcm(raw)
                 except RuntimeError:
                     # A clip that cannot be read yet could be the recording: decide later.
@@ -575,7 +598,7 @@ class Reader:
                     connection.close()
             if not matched:
                 raise RuntimeError('VOICE_MESSAGE_IDENTITY_NOT_FOUND')
-            raw = load_voice_blob(self.account, {**record, 'passphrase': self.passphrase}, nt)
+            raw = load_voice_blob(self.account, {**record, 'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt)
             duration, sample_rate = record['durationSeconds'], 0
             if format == 'wav':
                 try:
