@@ -282,7 +282,7 @@ async function fixture(t) {
   fs.cpSync('packages/dsh-social-bridge-plugin/skills',path.join(pluginDir,'skills'),{recursive:true});
   for(const name of ['plugin-api','extension-runtime'])fs.cpSync('packages/'+name,path.join(dir,'packages',name),{recursive:true});
   fs.mkdirSync(path.join(dir,'components/qq-bridge/src'),{recursive:true});fs.copyFileSync('components/qq-bridge/src/safe-fetch.js',path.join(dir,'components/qq-bridge/src/safe-fetch.js'));
-  for(const name of ['htmlparser2','entities','domhandler','domutils','dom-serializer','domelementtype'])fs.cpSync('packages/dsh-social-bridge-plugin/node_modules/'+name,path.join(dir,'node_modules',name),{recursive:true});
+  for(const name of ['htmlparser2','entities','domhandler','domutils','dom-serializer','domelementtype'])fs.cpSync('node_modules/'+name,path.join(dir,'node_modules',name),{recursive:true});
   fs.mkdirSync(path.join(dir,'state'));
   fs.writeFileSync(path.join(dir,'state/bridge-config.json'),JSON.stringify({role:persona,persona_name:'测试人格',roles:{}}));
   const {apply}=await import(pathToFileURL(path.join(pluginDir,'native-context.mjs')).href);
@@ -434,10 +434,10 @@ test('moving between real workspace directories inherits every event, keeps the 
   const same=await registry.create(f.dir,'原目录');
   const unchanged=await r.request('/session-groups/move',{conversationKey:key,groupId:same.id,expectedSessionId:first.sessionId,confirmed:true});assert.equal(unchanged.sessionId,first.sessionId);assert.equal(unchanged.historyCopied,false);
   const target=path.join(f.dir,'目标 工作区');fs.mkdirSync(target);const listed=await r.request('/session-groups');
-  const created=await r.request('/session-groups/create',{title:'日常',path:target,revision:listed.revision}),group=created.groups.find(item=>item.path===target);
+  const created=await r.request('/session-groups/create',{title:'日常',path:target,revision:listed.revision}),group=created.groups.find(item=>fs.realpathSync(item.path)===fs.realpathSync(target));
   const moved=await r.request('/session-groups/move',{conversationKey:key,groupId:group.id,expectedSessionId:first.sessionId,confirmed:true});
   assert.notEqual(moved.sessionId,first.sessionId);assert.equal(moved.historyCopied,true);assert(f.archived.has(first.sessionId));assert.deepEqual(original.snapshotEvents(),before);
-  const child=f.store.get(moved.sessionId);assert.equal(child.header.cwd,target);assert.equal(child.header.parentSession,first.sessionId);assert.deepEqual(child.snapshotEvents(),before);assert.equal(child.eventAt(child.surface.nodes[0]).type,'system/message');
+  const child=f.store.get(moved.sessionId);assert.equal(child.header.cwd,await fs.promises.realpath(target));assert.equal(child.header.parentSession,first.sessionId);assert.deepEqual(child.snapshotEvents(),before);assert.equal(child.eventAt(child.surface.nodes[0]).type,'system/message');
   assert.equal(r.calls.create.at(-1).inheritedEventCount,before.length);assert.equal(r.calls.model.length,1,'moving never calls the model');
   assert.equal((await r.request('/sessions')).sessions[0].groupId,group.id);
   await r.stop();const resumed=await f.start({workspaceRegistry:registry});
@@ -464,7 +464,7 @@ test('an uninitialized allowed chat can select its workspace before its first na
   const selected=await r.request('/session-groups/move',{conversationKey:key,groupId:group.id,expectedSessionId:null});assert.equal(selected.sessionId,null);assert.equal(r.calls.create.length,0);
   assert.equal((await r.request('/session-groups')).assignments[key],group.id);
   assert.equal((await r.request('/session-groups/delete',{groupId:group.id,revision:(await r.request('/session-groups')).revision,confirmed:true},409)).error,'SESSION_GROUP_NOT_EMPTY');
-  const first=await r.request('/followup',{...info,message:'首次消息'});assert.equal(f.store.get(first.sessionId).header.cwd,directory);assert.equal((await r.request('/sessions')).sessions[0].groupId,group.id);
+  const first=await r.request('/followup',{...info,message:'首次消息'});assert.equal(f.store.get(first.sessionId).header.cwd,await fs.promises.realpath(directory));assert.equal((await r.request('/sessions')).sessions[0].groupId,group.id);
 });
 
 test('empty sessions admit extension slots after the native system head and keep them bounded after resume',async t=>{

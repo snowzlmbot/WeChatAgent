@@ -191,21 +191,71 @@ def push_payload(talker, message, names, own_wxid, identity=None):
 
 
 class Reader:
+    # Fixture instances are built with __new__, bypassing __init__, so the
+    # page-key mode needs a class-level default as well.
+    page_keys = {}
+
+    def resolve_account(self, configured):
+        """(account_dir, page_keys) for the account whose databases really open.
+
+        WeFlow-config.json records the account the desktop client exported at
+        setup time. That record outlives the account: after a re-login the file
+        still names the old wxid, whose databases are now encrypted under a key
+        this install no longer has, while the mirrored profile carries page keys
+        for the account that is actually online.
+
+        Candidates are tried in order and the first one that authenticates wins:
+
+          1. the configured account, via its own page keys or its passphrase;
+          2. the account named in profile-keys.json's accountBinding, under the
+             mirrored profile directory, via those page keys.
+
+        Raises when neither authenticates: silently reading a stale snapshot
+        would publish old messages as if they were current.
+        """
+        binding = nt.profile_key_binding(str(self.profile_keys_path))
+        candidates = []
+        if configured is not None:
+            candidates.append(pathlib.Path(configured))
+        if binding:
+            for base in (self.root / 'state' / 'agent-wechat' / 'hub' / 'accounts'
+                         / 'primary' / 'profile' / 'xwechat_files',
+                         pathlib.Path.home() / 'Library' / 'Containers'
+                         / 'com.tencent.xinWeChat' / 'Data' / 'Documents' / 'xwechat_files'):
+                candidates.append(base / binding)
+        seen = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key in seen or not (candidate / 'db_storage').is_dir():
+                continue
+            seen.add(key)
+            page_keys = nt.load_profile_page_keys(str(self.profile_keys_path), candidate.name)
+            message_db = candidate / 'db_storage' / 'message' / 'message_0.db'
+            contact_db = candidate / 'db_storage' / 'contact' / 'contact.db'
+            if (page_keys and nt.page_key_for(page_keys, str(message_db), candidate.name)
+                    and nt.page_key_for(page_keys, str(contact_db), candidate.name)):
+                return candidate, page_keys
+            if (not page_keys and self.passphrase
+                    and nt.verify_passphrase_native(self.passphrase, str(message_db)) is True):
+                return candidate, {}
+        raise RuntimeError('Selected account database credential verification failed')
+
     def __init__(self, root=ROOT, metadata_readonly=False):
         self.root = pathlib.Path(root)
         self.settings_file = self.root / 'state' / 'weflow' / 'WeFlow-config.json'
         settings = read_json(self.settings_file)
         selected = local_secret(settings['myWxid'])
         database_root = pathlib.Path(local_secret(settings['dbPath']))
-        self.account = database_root if (database_root / 'db_storage').is_dir() else database_root / selected
-        if not (self.account / 'db_storage').is_dir():
-            raise RuntimeError('Selected account database directory is unavailable')
+        self.passphrase = local_secret(settings['decryptKey'])
+        self.profile_keys_path = (self.root / 'state' / 'agent-wechat' / 'hub'
+                                  / 'accounts' / 'primary' / 'agent' / 'profile-keys.json')
+        configured = database_root if (database_root / 'db_storage').is_dir() else database_root / selected
+        self.account, self.page_keys = self.resolve_account(configured)
+        self.account_binding = self.account.name
         self.message_db = self.account / 'db_storage' / 'message' / 'message_0.db'
         self.contact_db = self.account / 'db_storage' / 'contact' / 'contact.db'
-        self.passphrase = local_secret(settings['decryptKey'])
-        if nt.verify_passphrase_native(self.passphrase, str(self.message_db)) is not True:
-            raise RuntimeError('Selected account database credential verification failed')
-        self.own_wxid = read_json(self.root / 'state' / 'wechat-io-config.json').get('self_wxid') or clean_account_wxid(selected)
+        self.own_wxid = (read_json(self.root / 'state' / 'wechat-io-config.json').get('self_wxid')
+                         or clean_account_wxid(self.account.name))
         self.names = {}
         self.names_lock = threading.Lock()
         self.names_refreshed_at = 0
@@ -242,11 +292,19 @@ class Reader:
         for connection in connections:
             connection.close()
 
+    def database_key(self, path):
+        """(key, salt) for one database: a stored page key first, passphrase second."""
+        page_key = nt.page_key_for(getattr(self, 'page_keys', {}), str(path),
+                                   getattr(self, 'account_binding', ''))
+        if page_key:
+            return page_key, ''
+        return nt.derive_database_key(str(path), '', '', self.passphrase)
+
     def refresh_names(self, max_age=0):
         with self.names_lock:
             if max_age and time.monotonic() - self.names_refreshed_at < max_age:
                 return
-            key, salt = nt.derive_database_key(str(self.contact_db), '', '', self.passphrase)
+            key, salt = self.database_key(self.contact_db)
             names = nt.load_contact_names(str(self.contact_db), key, salt)
             retained_names = not names
             if not names:
@@ -278,7 +336,7 @@ class Reader:
                 continue
             connection = None
             try:
-                key, salt = nt.derive_database_key(str(file), '', '', self.passphrase)
+                key, salt = self.database_key(file)
                 connection, cursor = nt.connect_nt_db(str(file), key, salt)
                 cursor.execute('PRAGMA query_only=ON')
                 cursor.execute('PRAGMA busy_timeout=2000')
@@ -369,7 +427,10 @@ class Reader:
         return contacts
 
     def open_messages(self):
-        pairs, failures = nt.connect_message_shards_detailed(str(self.message_db), '', '', self.passphrase)
+        if getattr(self, 'page_keys', {}):
+            pairs, failures = nt.connect_message_shards_with_page_keys(str(self.message_db), self.page_keys)
+        else:
+            pairs, failures = nt.connect_message_shards_detailed(str(self.message_db), '', '', self.passphrase)
         if failures or not pairs:
             for _, connection in pairs:
                 connection.close()
@@ -458,7 +519,7 @@ class Reader:
             for row in candidates:
                 try:
                     raw = load_voice_blob(self.account, {'talker': talker, 'localId': row['localId'],
-                                                        'passphrase': self.passphrase}, nt, deadline=deadline)
+                                                        'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt, deadline=deadline)
                     if silk_frame_digest(raw) == digest:
                         matching.append(row)
                 except RuntimeError:
@@ -522,7 +583,7 @@ class Reader:
             for row in candidates:
                 try:
                     raw = load_voice_blob(self.account, {'talker': talker, 'localId': row['localId'],
-                                                        'passphrase': self.passphrase}, nt, deadline=deadline)
+                                                        'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt, deadline=deadline)
                     pcm = self.decode_voice_pcm(raw)
                 except RuntimeError:
                     # A clip that cannot be read yet could be the recording: decide later.
@@ -575,7 +636,7 @@ class Reader:
                     connection.close()
             if not matched:
                 raise RuntimeError('VOICE_MESSAGE_IDENTITY_NOT_FOUND')
-            raw = load_voice_blob(self.account, {**record, 'passphrase': self.passphrase}, nt)
+            raw = load_voice_blob(self.account, {**record, 'passphrase': self.passphrase, 'pageKeys': getattr(self, 'page_keys', {})}, nt)
             duration, sample_rate = record['durationSeconds'], 0
             if format == 'wav':
                 try:

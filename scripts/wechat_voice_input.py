@@ -223,7 +223,14 @@ def load_voice_blob(account, record, nt, *, deadline=None):
             raise PermissionError('VOICE_DATABASE_LINK_REJECTED')
         connection = None
         try:
-            key, salt = nt.derive_database_key(str(shard), '', '', record['passphrase'])
+            # A mirrored profile carries one derived page key per database; in
+            # that mode there is no passphrase to feed into the KDF.
+            lookup = getattr(nt, 'page_key_for', None)
+            page_key = lookup(record.get('pageKeys') or {}, str(shard)) if lookup else ''
+            if page_key:
+                key, salt = page_key, ''
+            else:
+                key, salt = nt.derive_database_key(str(shard), '', '', record['passphrase'])
             connection, cursor = nt.connect_nt_db(str(shard), key, salt)
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             cursor.execute('PRAGMA query_only=ON')

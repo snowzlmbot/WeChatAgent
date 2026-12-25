@@ -16,12 +16,12 @@ async function freePort() {
   await new Promise((resolve) => server.close(resolve));
   return port;
 }
-function waitFor(check, timeoutMs = 5000) {
+function waitFor(check, timeoutMs = 5000, detail = () => '') {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const timer = setInterval(() => {
       if (check()) { clearInterval(timer); resolve(check()); }
-      else if (Date.now() - started > timeoutMs) { clearInterval(timer); reject(new Error('timed out')); }
+      else if (Date.now() - started > timeoutMs) { clearInterval(timer); reject(new Error('timed out: ' + detail())); }
     }, 10);
   });
 }
@@ -57,12 +57,19 @@ test('OneBot group batch reaches plugin and only RESPOND sends a OneBot action',
   const child = spawn(process.execPath, ['src/social-bridge.js', configPath], {
     cwd: root, env: { ...process.env, SOCIAL_DSH_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
+  const childExit = new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) resolve();
+    else {
+      child.once('exit', resolve);
+      child.once('error', resolve);
+    }
+  });
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
   child.stderr.on('data', (chunk) => { output += chunk; });
   let ws;
   try {
-    await waitFor(() => output.includes('reverse OneBot listening'));
+    await waitFor(() => output.includes('reverse OneBot listening'), 5000, () => output);
     ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
     const actions = [];
@@ -84,13 +91,13 @@ test('OneBot group batch reaches plugin and only RESPOND sends a OneBot action',
     sendEvent(999, '不在白名单');
     sendEvent(123, '今天训练怎么样');
     sendEvent(123, '跑到 0.42');
-    await waitFor(() => prompts.length === 1);
+    await waitFor(() => prompts.length === 1, 5000, () => JSON.stringify({ output, prompts, actions }));
     assert.equal(actions.length, 0);
     assert.match(prompts[0].message, /今天训练怎么样/);
     assert.match(prompts[0].message, /跑到 0.42/);
     answer = 'RESPOND: 可以再跑一轮看看';
     sendEvent(123, '@小助手 你怎么看');
-    await waitFor(() => actions.length === 1);
+    await waitFor(() => actions.length === 1, 5000, () => JSON.stringify({ output, prompts, actions }));
     assert.equal(actions[0].action, 'send_group_msg');
     assert.equal(actions[0].params.group_id, 123);
     assert.equal(actions[0].params.message[0].data.text, '可以再跑一轮看看');
@@ -99,13 +106,15 @@ test('OneBot group batch reaches plugin and only RESPOND sends a OneBot action',
       self_id: 99, user_id: 42, time: Date.now() / 1000,
       sender: { user_id: 42, nickname: '柔石激化' },
       message: [{ type: 'text', data: { text: '你好' } }] }));
-    await waitFor(() => actions.length === 2);
+    await waitFor(() => actions.length === 2, 5000, () => JSON.stringify({ output, prompts, actions }));
     assert.equal(actions[1].action, 'send_private_msg');
     assert.equal(actions[1].params.user_id, 42);
     assert.equal(prompts[2].conversationKey, 'wechat:private:42');
     assert.equal(fs.existsSync(config.message_buffer.path), true);
   } finally {
-    ws?.close();const exited=new Promise(resolve=>child.once('exit',resolve));child.kill();await exited;
+    ws?.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await childExit;
     await new Promise((resolve) => plugin.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   }

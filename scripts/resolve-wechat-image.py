@@ -53,7 +53,7 @@ def resolve(descriptor):
     if resource.is_file():
         connection = None
         try:
-            key, salt = reader_api.nt.derive_database_key(str(resource), '', '', reader.passphrase)
+            key, salt = reader.database_key(resource)
             connection, cursor = reader_api.nt.connect_nt_db(str(resource), key, salt)
             cursor.execute('PRAGMA query_only=ON')
             if int(descriptor['serverId'] or 0):

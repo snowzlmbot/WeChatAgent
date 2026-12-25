@@ -427,12 +427,12 @@ test('a queued recording is checked again when the queue reaches it and when the
   const spawnImpl = () => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.stderr.resume = () => {};
-    const record = { answers: [] };
+    const record = { answers: [], askedToRecord: false };
     spawned.push(record);
     child.stdin = { destroyed: false, on() {}, end() {},
       write(text) {
         const message = JSON.parse(text);
-        if (message.operation === 'voice') return setImmediate(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ ask: 'record' }) + '\n')));
+        if (message.operation === 'voice') return setImmediate(() => { record.askedToRecord = true; child.stdout.emit('data', Buffer.from(JSON.stringify({ ask: 'record' }) + '\n')); });
         record.answers.push(message);
         setImmediate(() => {
           child.stdout.emit('data', Buffer.from(JSON.stringify(message.allowed ? { ok: true, data: { ret: 0, submitted: true } }
@@ -445,7 +445,15 @@ test('a queued recording is checked again when the queue reaches it and when the
   };
   const sender = new InputSender(root, { spawnImpl });
   let state = '';
-  const precheck = async () => state;
+  let precheckCalls = 0, releasePreKey;
+  const preKeyGate = new Promise(resolve => { releasePreKey = resolve; });
+  const precheck = async () => {
+    precheckCalls++;
+    // Hold the final worker check until the test revokes the account, so this
+    // assertion is ordered by the protocol event rather than timer scheduling.
+    if (precheckCalls === 5) await preKeyGate;
+    return state;
+  };
   const voice = () => sender.request('voice', { account: 'acct', kind: 'private', target: '123', name: '小明', wxid: 'wxid_ming', pcmBase64: 'AAAA', voicePurpose: 'reply', confirmRecording: true }, { precheck });
   assert.deepEqual(await voice(), { ret: 0, submitted: true });
   assert.deepEqual(spawned[0].answers, [{ allowed: true }]);
@@ -458,8 +466,9 @@ test('a queued recording is checked again when the queue reaches it and when the
   // Revoked after the worker started but before the key: the worker is told no.
   state = '';
   const pending = voice();
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await until(() => precheckCalls === 5, 'recording worker pre-key authorization check');
   state = 'INPUT_ACCOUNT_CHANGED';
+  releasePreKey();
   await assert.rejects(pending, error => error.message === 'API_HTTP_409' && error.senderCode === 'INPUT_ACCOUNT_CHANGED');
   assert.deepEqual(spawned.at(-1).answers, [{ allowed: false, code: 'INPUT_ACCOUNT_CHANGED' }]);
   void release;

@@ -1,5 +1,5 @@
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';
-import {consoleRoute,routeKey,MAIN_PAGES,featureLocation,chatRows,filterChats,effectiveChatFeature} from '../public/console/layout-model.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
+import {consoleRoute,routeKey,MAIN_PAGES,featureLocation,chatRows,filterChats,effectiveChatFeature,hasPendingRestart} from '../public/console/layout-model.mjs';
 import {createWorkspaceLayout} from '../public/console/workspace-layout.js';
 const key='wechat:private:123',group='wechat:group:456';
 const config=()=>({wechat:{whitelist:{private:['123'],groups:['456']},workModes:{[key]:'assistant'},search:{enabled:false,chats:{[key]:true}},stickers:{enabled:true,chats:{}},proactive:{enabled:false,chats:{[group]:true}},context:{enabled:true,maxTokens:100000,chats:{[group]:0}},assistant:{fileTransferChats:{[key]:true}},dshAccess:{chats:{[key]:{mode:'native',preset:'standard',skills:['saved'],tools:['read'],remoteApproval:true}}}},persona:{default:'默认人格',chats:{[key]:'助手人格'}}});
@@ -16,6 +16,18 @@ test('main entries preserve legacy links and isolate memory subpage routes',()=>
  assert.equal(routeKey(consoleRoute('#settings/assistant')),'settings/assistant');assert.equal(routeKey(consoleRoute('#stickers/sources')),'stickers/sources');assert.equal(routeKey(consoleRoute('#extensions/network')),'extensions/network');assert.equal(consoleRoute('#settings/unknown').section,'chat');assert.equal(consoleRoute('#not-a-page').page,'overview');
  const html=fs.readFileSync('public/console/index.html','utf8'),entries=[...html.matchAll(/data-page="([^"]+)"/g)].map(match=>match[1]).filter(id=>id!=='setup');assert.deepEqual(entries,MAIN_PAGES);
 });
+test('restart indicators follow actual changed non-live fields and disappear when drafts return to baseline',()=>{
+ const saved={runtime:{dshDesktop:'/Applications/DeepSeek Harness.app'},dsh:{provider:'deepseek-account',model:'deepseek-flash'},wechat:{stickers:{enabled:true}}};
+ const draft=structuredClone(saved);
+ assert.equal(hasPendingRestart('runtime.dshDesktop',saved,draft),false);
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),false);
+ draft.dsh.provider='openai';
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),true);
+ assert.equal(hasPendingRestart('dsh.model',saved,draft),false);
+ assert.equal(hasPendingRestart('wechat.stickers.enabled',saved,{...draft,wechat:{stickers:{enabled:false}}}),false);
+ draft.dsh.provider=saved.dsh.provider;
+ assert.equal(hasPendingRestart('dsh.provider',saved,draft),false);
+});
 test('feature links lead to one canonical configuration without changing permission policy',()=>{
  assert.equal(featureLocation('native-search'),'#extensions/network');assert.equal(featureLocation('native-web-reader'),'#extensions/network');assert.equal(featureLocation('dsh-meme'),'#stickers/sources');assert.equal(featureLocation('native-stickers'),'#stickers/sending');assert.equal(featureLocation('native-proactive'),'#settings/chat');assert.equal(featureLocation('native-context'),'#settings/context');assert.equal(featureLocation('native-member-memory'),null);assert.equal(featureLocation('third-party'),null);
 });
@@ -30,6 +42,39 @@ test('merged chat rendering is read-only, escaped and retains one settings entry
 });
 test('offline DSH leaves contact settings available and never invents a session',async()=>{
  const f=fixture({offline:true}),before=JSON.stringify(f.state.config),html=await f.ui.chatsPage();assert.equal([...html.matchAll(/data-chat-select=/g)].length,2);assert.match(html,/任务与用量暂不可用/);assert.match(html,/初始化此聊天/);assert(!html.includes('native-123'));assert.equal(JSON.stringify(f.state.config),before);
+});
+test('console chat loading keeps the rest of the console available when Agent WeChat is offline',async()=>{
+ const source=fs.readFileSync('public/console/console.js','utf8');
+ const helperStart=source.indexOf('const chatUnavailableMessage');
+ const helperEnd=source.indexOf('function updateDraftUI()',helperStart);
+ assert(helperStart>=0 && helperEnd>helperStart);
+ const state={chatLoadError:'',names:new Map()},messages=[],connectionError={textContent:'',hidden:true};
+ const context={api:null,state,showError:message=>{messages.push(message);connectionError.textContent=message;connectionError.hidden=false;},$:selector=>selector==='#connection-error'?connectionError:null};
+ const loadChats=vm.runInNewContext(source.slice(helperStart,helperEnd)+';loadChats',context);
+ context.api=async route=>{assert.equal(route,'/api/chats');throw new Error('daemon 不可达');};
+ await loadChats();
+ assert.equal(state.chatLoadError,'daemon 不可达');
+ assert.deepEqual(messages,['聊天暂不可用：daemon 不可达 设置与诊断页面仍可使用。']);
+ assert.equal(connectionError.hidden,false);
+ context.api=async route=>{assert.equal(route,'/api/chats');return {chats:[{key:'wechat:private:123',name:'好友'}]};};
+ await loadChats();
+ assert.equal(state.chatLoadError,'');
+ assert.deepEqual([...state.names], [['wechat:private:123','好友']]);
+ assert.equal(connectionError.hidden,true);
+ assert.equal(connectionError.textContent,'');
+ state.chatLoadError='';connectionError.textContent='聊天暂不可用：操作失败，请检查配置和本机文件。 设置与诊断页面仍可使用。';connectionError.hidden=false;
+ await loadChats();
+ assert.equal(connectionError.hidden,true);
+ assert.equal(connectionError.textContent,'');
+ state.chatLoadError='daemon 不可达';connectionError.textContent='其他操作错误';connectionError.hidden=false;
+ await loadChats();
+ assert.equal(connectionError.hidden,false);
+ assert.equal(connectionError.textContent,'其他操作错误');
+ const loadBody=source.slice(source.indexOf('async function load()'),source.indexOf('// 聊天筛选'));
+ assert.match(loadBody,/loadChats\(\)/);
+ assert.doesNotMatch(loadBody,/api\(['"]\/api\/chats/);
+ assert.match(source,/page === 'chats' && state\.chatLoadError/);
+ assert.match(source,/if \(!state\.chatLoadError\) \$\('#connection-error'\)\.hidden = true;/);
 });
 
 test('memory shortcuts keep the selected saved chat and do not expose unsaved group drafts',async()=>{

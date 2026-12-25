@@ -6,6 +6,10 @@ import { projectRoot } from './project-config.mjs';
 import { buildIcons, embedExecutableIcon } from './build-icons.mjs';
 
 const root = projectRoot;
+if (process.platform !== 'win32') {
+  const { buildPortableDesktop } = await import('./build-portable-desktop.mjs');
+  await buildPortableDesktop(root);
+} else {
 const runtime = path.join(root, 'node_modules/electron/dist');
 if (!fs.existsSync(path.join(runtime,'electron.exe'))) throw new Error('未找到已有 Electron 运行环境，请先在源码目录安装开发依赖。');
 const output = path.join(root, 'release', 'WeChatAgent');
@@ -36,3 +40,4 @@ fs.copyFileSync(path.join(root, 'LICENSES.md'), path.join(output, 'PROJECT-LICEN
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 fs.writeFileSync(path.join(output, 'BUILD.json'), JSON.stringify({ product: 'WeChatAgent', version: pkg.releaseVersion ?? pkg.version, electron: fs.readFileSync(path.join(runtime, 'version'), 'utf8').trim(), node: process.version, entry: 'WeChatAgent.exe', projectRelativeToRuntime: '../..', projectDataBundled: false }, null, 2));
 console.log('Desktop application built: ' + launcher);
+}

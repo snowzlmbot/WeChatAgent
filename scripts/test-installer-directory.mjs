@@ -35,6 +35,39 @@ test('the installer has one native root selector and validates before uninstalli
   assert.match(fs.readFileSync(path.join(root, 'scripts/build-installer.mjs'), 'utf8'), /singleDirectoryTemplate\(assisted\)/);
 });
 
+test('existing macOS data-live workspace is selected for a rebuilt bundle when no storage.ini exists', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wca-live-data-'));
+  try {
+    const legacyHome = path.join(base, 'WeChatAgent');
+    fs.mkdirSync(path.join(legacyHome, 'data-live/workspace/config'), { recursive: true });
+    fs.writeFileSync(path.join(legacyHome, 'data-live/workspace/config/wechatagent.json'), '{}');
+    assert.equal(storage.existingLegacyDataHome(legacyHome), path.join(legacyHome, 'data-live'));
+    assert.equal(storage.existingLegacyDataHome(path.join(base, 'missing')), '');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('an explicit Storage.dataHome still wins over the legacy data-live fallback', () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wca-storage-priority-')));
+  try {
+    const appDir = path.join(base, 'WeChatAgent.app', 'Contents', 'Resources');
+    const legacyHome = path.join(base, 'WeChatAgent');
+    const liveHome = path.join(legacyHome, 'data-live');
+    const selectedHome = path.join(base, 'custom data');
+    fs.mkdirSync(path.join(appDir), { recursive: true });
+    fs.mkdirSync(path.join(liveHome, 'workspace/config'), { recursive: true });
+    fs.writeFileSync(path.join(liveHome, 'workspace/config/wechatagent.json'), '{}');
+    fs.writeFileSync(path.join(appDir, 'storage.ini'), ini('Storage', { dataHome: selectedHome }));
+    const selected = storage.resolveStorageLocation({
+      appDir, legacyHome, fallback: storage.existingLegacyDataHome(legacyHome) || path.join(base, 'default data'),
+    });
+    assert.equal(selected.dataHome, selectedHome);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('compiled NSIS storage selection preserves upgrades and derives both folders from one root', {
   skip: process.platform !== 'win32' || !compiler || !templateFile ? 'Windows and the cached NSIS compiler/build dependencies are required' : false,
 }, async t => {

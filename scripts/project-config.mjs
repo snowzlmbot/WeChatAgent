@@ -41,8 +41,36 @@ export function validateConfig(config) {
   validateContextSettings(config.wechat?.context);
   validateWebReaderSettings(config.wechat?.webReader);
   if (config.version !== 1) throw new Error('Unsupported WeChatAgent config version');
-  if (!['nt', 'bundled', 'existing'].includes(config.runtime?.weflowMode ?? 'nt')) throw new Error('weflowMode must be nt, bundled or existing');
-  if (!['wechat-hook', INPUT_BACKEND].includes(config.runtime?.sender)) throw new Error('sender must be wechat-hook or wechat-input; the UIA and Helper senders have been removed');
+  const provider = config.agent?.provider ?? 'dsh';
+  if (!['dsh', 'openclaw'].includes(provider)) throw new Error('agent.provider must be dsh or openclaw');
+  if (provider === 'openclaw') {
+    const settings = config.agent?.openclaw;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Configure the OpenClaw Gateway connection');
+    if (typeof settings.baseUrl !== 'string' || settings.baseUrl.length > 2048 || /[\0\r\n]/.test(settings.baseUrl)) throw new Error('Invalid OpenClaw Gateway URL');
+    const url = new URL(settings.baseUrl);
+    const loopback = ['127.0.0.1', '::1', '[::1]', 'localhost'].includes(url.hostname.toLowerCase());
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/' || url.protocol === 'http:' && !loopback) throw new Error('OpenClaw Gateway must use HTTPS or an HTTP loopback URL');
+    if (typeof settings.agentId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(settings.agentId)) throw new Error('Invalid OpenClaw agent ID');
+  }
+  const agentWechat = config.runtime?.sender === 'agent-wechat';
+  if (!['nt', 'bundled', 'existing', ...(agentWechat ? ['agent-wechat'] : [])].includes(config.runtime?.weflowMode ?? 'nt')) throw new Error('weflowMode must be nt, bundled, existing or agent-wechat');
+  if (agentWechat && config.runtime.weflowMode !== 'agent-wechat') throw new Error('Agent WeChat transport requires runtime.weflowMode=agent-wechat');
+  if (!['wechat-hook', INPUT_BACKEND, 'agent-wechat'].includes(config.runtime?.sender)) throw new Error('sender must be wechat-hook, wechat-input or agent-wechat; the UIA and Helper senders have been removed');
+  if (agentWechat) {
+    config.agentWechat ??= { baseUrl: 'http://127.0.0.1:6174', accountId: '', localDaemon: true };
+    const settings = config.agentWechat;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Agent WeChat API settings are required');
+    for (const [key, limit] of [['baseUrl', 2048], ['accountId', 256]]) {
+      const value = settings[key] ?? '';
+      if (typeof value !== 'string' || value.length > limit || /[\0\r\n]/.test(value)) throw new Error('Invalid Agent WeChat ' + key);
+    }
+    if (settings.localDaemon !== undefined && typeof settings.localDaemon !== 'boolean') throw new Error('Agent WeChat localDaemon must be a boolean');
+    if (settings.baseUrl) {
+      const url = new URL(settings.baseUrl);
+      const loopback = ['127.0.0.1', '::1', '[::1]', 'localhost'].includes(url.hostname.toLowerCase());
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/' || url.protocol === 'http:' && !loopback) throw new Error('Agent WeChat API must use HTTPS or an HTTP loopback URL');
+    }
+  } else if ((config.runtime?.weflowMode ?? 'nt') !== 'nt' && config.runtime?.sender === INPUT_BACKEND) throw new Error('Foreground input requires the NT reader for account and receipt checks');
   if (config.runtime.sender === INPUT_BACKEND) {
     if ((config.runtime.weflowMode ?? 'nt') !== 'nt') throw new Error('Foreground input requires the NT reader for account and receipt checks');
     try { inputSettings(config, projectRoot); } catch (error) { throw new Error('Invalid foreground input settings: ' + error.message); }
@@ -62,7 +90,7 @@ export function validateConfig(config) {
   const ports = Object.values(config.ports ?? {});
   if (ports.length !== 4 || ports.some(p => !Number.isInteger(p) || p < 1024 || p > 65535) || new Set(ports).size !== 4) throw new Error('Configure four distinct service ports between 1024 and 65535');
   if (!['weflow','onebot','adapter','dshPlugin'].every(key => Number.isInteger(config.ports[key]))) throw new Error('Required ports: weflow, onebot, adapter, dshPlugin');
-  if (!config.runtime?.python || !Array.isArray(config.account?.nicknames) || !config.account.nicknames.length) throw new Error('Python and account nicknames are required');
+  if (!agentWechat && (!config.runtime?.python || !Array.isArray(config.account?.nicknames) || !config.account.nicknames.length)) throw new Error('Python and account nicknames are required');
   for (const kind of ['groups', 'private']) {
     if (!Array.isArray(config.wechat?.whitelist?.[kind]) || config.wechat.whitelist[kind].some(id => !/^\d+$/.test(String(id)) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0)) throw new Error(`Invalid ${kind} OneBot IDs; use the numeric IDs in Bridge logs`);
   }
@@ -76,7 +104,11 @@ export function prepare(root = projectRoot) {
   const configFile = path.join(root, 'config', 'wechatagent.json');
   if (!fs.existsSync(configFile)) fs.copyFileSync(path.join(root, 'config', 'wechatagent.example.json'), configFile);
   migrateConnections(root);
-  const config = validateConfig(read(configFile));
+  const config = read(configFile);
+  config.agent ??= { provider: 'dsh', openclaw: { baseUrl: 'http://127.0.0.1:18789', agentId: 'default' } };
+  config.agent.provider ??= 'dsh';
+  config.agent.openclaw ??= { baseUrl: 'http://127.0.0.1:18789', agentId: 'default' };
+  validateConfig(config);
   if(migrateHistorySettings(config)){validateConfig(config);write(configFile,config);}
   const migratedMeme=migrateDshSettings(root,config);if(migratedMeme!==null){validateConfig(config);write(configFile,config);}
   const state = path.join(root, 'state');
@@ -104,11 +136,24 @@ export function prepare(root = projectRoot) {
   const previousIo = fs.existsSync(ioFile) ? read(ioFile) : {};
   write(ioFile, { reader_base_url: `http://127.0.0.1:${config.ports.weflow}`,
     reader_token: previousIo.reader_token || crypto.randomBytes(32).toString('hex'),
+    ...(config.runtime.sender==='agent-wechat'?{agent_wechat:{enabled:true,base_url:config.agentWechat.baseUrl,account_id:config.agentWechat.accountId||'primary'}}:{}),
     self_wxid: previousIo.self_wxid || '', onebot_ws_url: `ws://127.0.0.1:${config.ports.onebot}/ws` });
   const roleText = name => roleTexts.get(name);
+  if(config.runtime.sender==='agent-wechat')fs.mkdirSync(path.join(state,'agent-wechat'),{recursive:true});
+  if(config.agent.provider==='openclaw')fs.mkdirSync(path.join(state,'openclaw'),{recursive:true});
+  const agentConfig = {
+    provider: config.agent.provider,
+    ...(config.agent.provider === 'openclaw' ? {
+      openclaw: {
+        ...config.agent.openclaw,
+        tokenFile: path.join(state, 'openclaw/gateway-token.txt'),
+      },
+    } : {}),
+  };
   write(path.join(state, 'bridge-config.json'), {
     project_root:root,
-    platforms: { wechat: { enabled: true, adapter: 'wechat-onebot', onebot: { server: { host: '127.0.0.1', port: config.ports.onebot, path: '/ws', timeoutMs: 45000 } }, ...config.wechat } },
+    agent: agentConfig,
+    platforms: { wechat: { enabled: true, adapter: config.runtime.sender==='agent-wechat'?'agent-wechat':'wechat-onebot', ...(config.runtime.sender==='agent-wechat'?{agentWechat:{...config.agentWechat,tokenFile:path.join(state,'agent-wechat/api-token.txt'),stateFile:path.join(state,'agent-wechat/thread-map.json'),imageMapFile:path.join(state,'agent-wechat/image-map.json'),fileMapFile:path.join(state,'agent-wechat/file-map.json'),voiceMapFile:path.join(state,'agent-wechat/voice-map.json')}}:{onebot:{server:{host:'127.0.0.1',port:config.ports.onebot,path:'/ws',timeoutMs:45000}}}), ...config.wechat } },
     dsh_plugin: { url: `http://127.0.0.1:${config.ports.dshPlugin}`, timeoutMs: 190000 },
     sticker_policy_file: configFile,
     search_policy_file: configFile,

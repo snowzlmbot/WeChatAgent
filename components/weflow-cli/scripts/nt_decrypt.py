@@ -20,6 +20,8 @@ import struct
 
 import hashlib
 
+import base64
+
 import ctypes
 
 from ctypes import wintypes, c_void_p, c_size_t, create_string_buffer, byref, sizeof
@@ -51,7 +53,9 @@ def load_contact_names(contact_db_path, contact_key_hex, contact_salt_hex):
     一个没关的连接会把文件锁住（同一个坑早先在这个文件的分片读取里踩过一次）。
     读了一半也保留已经拿到的名字，而不是整份丢掉。
     """
-    if not contact_db_path or not contact_key_hex or not contact_salt_hex:
+    # An empty salt is a valid input: the caller is passing an already-derived
+    # page key, which goes into PRAGMA key on its own (no KDF, no salt).
+    if not contact_db_path or not contact_key_hex:
         return {}
     if not os.path.isfile(contact_db_path):
         return {}
@@ -192,6 +196,120 @@ def connect_message_shards_detailed(db_path, key_hex, salt_hex, passphrase=''):
             break
         else:
             failures.append({'name': os.path.basename(shard), 'reason': failure_reason})
+    return pairs, failures
+
+def read_profile_keys(keys_file):
+    """Parsed profile-keys.json, or None when missing, malformed or not an object."""
+    try:
+        with open(keys_file, 'r', encoding='utf-8-sig') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def profile_key_binding(keys_file):
+    """The account fingerprint a profile-keys.json was derived for, or ''."""
+    data = read_profile_keys(keys_file)
+    binding = data.get('accountBinding') if data else None
+    return binding if isinstance(binding, str) else ''
+
+
+def load_profile_page_keys(keys_file, account_binding=None):
+    """Read a WeChat profile-keys.json into {relativePath: page_key_hex}.
+
+    The file lists one already-derived SQLCipher page key per database. These
+    page keys open the database directly (`PRAGMA key = "x'<hex>'"`), with no
+    PBKDF2 pass and no extra salt concatenation, so they take a different path
+    from the shared-passphrase installs handled above.
+
+    One keys file belongs to exactly one account, recorded in `accountBinding`.
+    A page key derived for one account does not open another account's database,
+    and offering it there would turn a clean credential failure into a silent
+    cross-account read attempt. Callers that know which account they are opening
+    therefore pass `account_binding` and get {} unless the file matches; `None`
+    skips that check and is only for inspection tooling.
+
+    Returns an empty dict for a missing, malformed or unsupported file: a keys
+    file that cannot be understood must not abort the caller, it only needs to
+    leave the passphrase path in charge.
+    """
+    data = read_profile_keys(keys_file)
+    if data is None:
+        return {}
+    if account_binding is not None:
+        binding = data.get('accountBinding')
+        if not isinstance(binding, str) or binding != account_binding:
+            return {}
+    result = {}
+    for item in data.get('databases') or []:
+        if not isinstance(item, dict):
+            continue
+        relative = item.get('relativePath')
+        encoded = item.get('rawPageKeyBase64')
+        if not isinstance(relative, str) or not isinstance(encoded, str):
+            continue
+        try:
+            page_key = base64.b64decode(encoded).hex()
+        except (ValueError, TypeError):
+            continue
+        if len(page_key) != 64:
+            continue
+        result[relative.replace('\\', '/')] = page_key
+    return result
+
+def page_key_for(page_keys, db_path, account_binding=''):
+    """The stored page key for `db_path`, or '' when the file is not listed.
+
+    Keys are stored as paths relative to the profile's db_storage directory, so
+    the lookup is a suffix match on the normalised absolute path. Two-stage
+    match (full relative path first, then basename) keeps a shard such as
+    message/message_0.db from being confused with media_0.db. When
+    `account_binding` is given, `db_path` must sit inside that account's
+    directory, so a same-named database under another account never matches.
+    """
+    if not page_keys:
+        return ''
+    normalised = str(db_path).replace('\\', '/')
+    if account_binding and ('/' + account_binding + '/') not in normalised:
+        return ''
+    for relative, page_key in page_keys.items():
+        if normalised.endswith('/' + relative):
+            return page_key
+    base = os.path.basename(normalised)
+    matches = [page_key for relative, page_key in page_keys.items()
+               if os.path.basename(relative) == base]
+    return matches[0] if len(matches) == 1 else ''
+
+def connect_message_shards_with_page_keys(db_path, page_keys):
+    """Open every message shard with its own stored page key.
+
+    Same (pairs, failures) contract as connect_message_shards_detailed, but
+    `page_keys` is consulted per shard instead of one shared key/salt pair,
+    because each shard carries its own derived key and header salt.
+    """
+    pairs = []
+    failures = []
+    for shard in discover_message_shards(db_path):
+        page_key = page_key_for(page_keys, shard)
+        if not page_key:
+            failures.append({'name': os.path.basename(shard), 'reason': 'KEY_MISSING'})
+            continue
+        conn = None
+        try:
+            # Empty salt: connect_nt_db then emits x'<page_key>' with nothing
+            # appended, which is the direct page-key form.
+            conn, _ = connect_nt_db(shard, page_key, '')
+            conn.execute('SELECT count(*) FROM sqlite_master').fetchone()
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            failures.append({'name': os.path.basename(shard), 'reason': 'KEY_REJECTED'})
+            continue
+        pairs.append((shard, conn))
     return pairs, failures
 
 def msg_tables(conn):

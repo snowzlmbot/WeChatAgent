@@ -29,6 +29,13 @@ export function readerAccountId(root, settings) {
 }
 
 export function activeReaderAccount(root) {
+  const config = read(path.join(root, 'config/wechatagent.json'));
+  if (config.runtime?.sender === 'agent-wechat') {
+    const baseUrl = String(config.agentWechat?.baseUrl ?? '').trim();
+    const accountId = String(config.agentWechat?.accountId ?? '').trim() || 'unselected';
+    const id = crypto.createHash('sha256').update('agent-wechat\0' + baseUrl + '\0' + accountId).digest('hex');
+    return { id, legacyId: '' };
+  }
   const value = read(path.join(root, 'state/weflow/active-account.json'), { id: '', legacyId: '' });
   for (const field of ['id', 'legacyId']) if (value[field] && !/^[a-f0-9]{64}$/.test(value[field])) throw Error('READER_ACCOUNT_STATE_INVALID');
   return { id: value.id || '', legacyId: value.legacyId || '' };

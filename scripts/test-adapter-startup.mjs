@@ -9,7 +9,7 @@ test('removed sending backends are rejected by configuration and adapter reload'
  const config=JSON.parse(fs.readFileSync(path.join(root,'config/wechatagent.example.json'),'utf8'));
  for(const sender of ['wechat-helper','wechat-helper-voice']){
   config.runtime.sender=sender;
-  assert.throws(()=>validateConfig(config),/sender must be wechat-hook or wechat-input/);
+  assert.throws(()=>validateConfig(config),/sender must be wechat-hook, wechat-input or agent-wechat/);
  }
  const f=fixture(t),file=path.join(f.directory,'config/wechatagent.json');
  const saved=JSON.parse(fs.readFileSync(file,'utf8'));

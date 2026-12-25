@@ -35,6 +35,9 @@ import { dshConfigurationMatches,sameProjectPath } from './dsh-configuration.mjs
 import { createProcessRecovery,startupConflictPorts } from './process-recovery.mjs';
 import { readerAccountId, cachedReaderAccount, applyReaderAccount,activeReaderAccount } from './reader-account-state.mjs';
 import {verifyWeChatAccount} from './wechat-account-check.mjs';
+import { createAgentWechatConsole } from './agent-wechat-console.mjs';
+import { AgentWechatHttpAdapter } from '../components/qq-bridge/src/adapters/wechat/agent-wechat-http-adapter.js';
+import { createOpenClawConsole } from './openclaw-console.mjs';
 
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -123,9 +126,11 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
     const raw = fs.readFileSync(fs.existsSync(configFile) ? configFile : path.join(root, 'config', 'wechatagent.example.json'), 'utf8');
     return { config: JSON.parse(raw.replace(/^\uFEFF/, '')), revision: hash(raw) };
   };
+  const agentWechatConsole = createAgentWechatConsole({root,configFor:()=>snapshot().config,fetchImpl});
+  const openClawConsole = createOpenClawConsole({root,configFor:()=>snapshot().config,fetchImpl});
   const safeText = input => {
     let text = String(input ?? '');
-    for (const relative of ['state/social-dsh-token.txt', 'state/hook/native-token.txt']) {
+    for (const relative of ['state/social-dsh-token.txt', 'state/hook/native-token.txt', 'state/agent-wechat/api-token.txt', 'state/openclaw/gateway-token.txt']) {
       const file = path.join(root, relative);
       if (fs.existsSync(file)) { const secret = fs.readFileSync(file, 'utf8').trim(); if (secret) text = text.split(secret).join('[已隐藏]'); }
     }
@@ -237,7 +242,33 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       ({ deliveryId, status, error, reason, durationMs, messageId, serverMessageId, receiptSource, submitState, interruption, receiptNote, truncated });
     return { deliveryId, ...pick(result), ...(result.error && !result.status ? { status: 'rejected' } : {}) };
   }
+  async function agentWechatStickerManager(route, body) {
+    const { config } = snapshot();
+    if (config.runtime.sender !== 'agent-wechat') throw fault('当前发送后端不是 Agent WeChat。', 409);
+    if (!agentWechatConsole.tokenConfigured()) throw fault('请先保存 Agent WeChat API token。', 503);
+    const agentConfig = config.agentWechat ?? {};
+    const adapter = new AgentWechatHttpAdapter({
+      baseUrl: agentConfig.baseUrl,
+      accountId: agentConfig.accountId,
+      token: fs.readFileSync(agentWechatConsole.tokenFile, 'utf8').trim(),
+      stateFile: path.join(root, 'state', 'agent-wechat', 'thread-map.json'),
+      stickerMetadataFile: path.join(root, 'state', 'agent-wechat', 'sticker-metadata.json'),
+      fetchImpl,
+    });
+    if (route === '') return adapter.listStickers();
+    if (route.startsWith('/image')) {
+      const query = new URLSearchParams(route.slice('/image'.length));
+      return adapter.getStickerPreview(query.get('id'), { animated: query.get('animated') === '1' });
+    }
+    if (!isRecord(body)) throw fault('表情操作参数无效。', 400);
+    if (route === '/import') return adapter.importSticker(body);
+    if (route === '/edit') return adapter.editSticker(body);
+    if (route === '/delete') return adapter.deleteSticker(body);
+    throw fault('表情操作不存在。', 404);
+  }
+
   async function stickerManager(route,body) {
+    if (snapshot().config.runtime.sender === 'agent-wechat') return agentWechatStickerManager(route, body);
     const {config}=snapshot(),io=optionalJson(path.join(root,'state','wechat-io-config.json'));
     if(!io.reader_token)throw fault('请先连接微信并启动读取服务，再管理表情包。',503);
     let response;
@@ -312,6 +343,42 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
     statusTime = Date.now();
     statusPromise = (async () => {
       const { config } = snapshot();
+      if (config.runtime.sender === 'agent-wechat') {
+        const tokenFile = path.join(root, 'state', 'social-dsh-token.txt');
+        const dshToken = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '';
+        const provider = config.agent?.provider ?? 'dsh';
+        const [transport, dsh, native] = await Promise.allSettled([
+          remote('http://127.0.0.1:' + config.ports.adapter + '/status'),
+          provider === 'openclaw' ? openClawConsole.status() : dshToken ? remote('http://127.0.0.1:' + config.ports.dshPlugin + '/health', dshToken) : Promise.reject(),
+          agentWechatConsole.tokenConfigured() ? agentWechatConsole.status() : Promise.reject(),
+        ]);
+        const adapter = transport.status === 'fulfilled' ? transport.value : null;
+        const health = dsh.status === 'fulfilled' ? dsh.value : null;
+        const apiStatus = native.status === 'fulfilled' ? native.value : null;
+        const agentReady = provider === 'openclaw'
+          ? health?.configured === true && health.ready === true
+          : health?.ok === true && health.project === 'WeChatAgent'
+            && sameProjectPath(health.projectRoot, root)
+            && health.contextMode === 'native-session-v1'
+            && health.behaviorPolicy === 'local-config-only-v1'
+            && health.imageInput === 'native-attachment-v1';
+        const transportReady = adapter?.backend === 'agent-wechat' && adapter.ready === true
+          && adapter.sender_account_verified === true;
+        const daemonReady = apiStatus?.ok === true;
+        const apiReady = daemonReady && apiStatus.account?.authenticated === true && apiStatus.account?.connection === 'online';
+        const { rows } = buffered();
+        const services = [
+          { id: 'reader', label: 'Agent WeChat', ready: daemonReady, detail: apiReady ? 'Agent WeChat 账号已登录' : daemonReady ? (apiStatus.account ? '账号尚未登录' : 'Daemon 已就绪，请登录微信账号') : 'Daemon 未连接，请检查 API token 与地址', port: null },
+          { id: 'bridge', label: '消息桥接', ready: transportReady, detail: transportReady ? 'HTTP/SSE 收发已连接' : '等待 Agent WeChat SSE 连接', port: config.ports.adapter },
+          { id: 'dsh', label: provider === 'openclaw' ? 'OpenClaw Gateway' : '模型连接', ready: agentReady, detail: agentReady ? (provider === 'openclaw' ? 'OpenClaw agent 已连接' : 'DSH 插件已连接') : (provider === 'openclaw' ? '检查 Gateway 地址、agent ID 与 token' : '打开 DSH 并启用本项目插件'), port: provider === 'openclaw' ? null : config.ports.dshPlugin },
+        ];
+        return { ready: transportReady && agentReady && apiReady, running: !!adapter || daemonReady, services,
+          lastError: safeText(adapter?.last_error ?? ''),
+          stats: { received: rows.filter(item => !item.outgoing).length, sent: rows.filter(item => item.outgoing).length, pending: rows.filter(item => !item.outgoing && !item.processed).length, chats: buffered().chatCount },
+          recent: rows.sort((left, right) => right.timestamp - left.timestamp).slice(0, 6).map(item => ({ key: item.key, name: item.conversation_name, text: item.text?.slice(0, 100), outgoing: item.outgoing, timestamp: item.timestamp })),
+          ...optionalJson(preferenceFile), activeJob: activeJob ? jobs.get(activeJob) : null,
+          latestJob: latestJob ? jobs.get(latestJob) : null, updatedAt: Date.now() };
+      }
       const io = optionalJson(path.join(root, 'state', 'wechat-io-config.json'));
       const tokenFile = path.join(root, 'state', 'social-dsh-token.txt');
       const token = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '';
@@ -351,9 +418,15 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
   function command(action, body = {}) {
     const ps = (file, ...args) => ({ exe: windowsPowerShellExecutable(), args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'scripts', 'console-powershell.ps1'), '-ScriptPath', path.join(root, 'scripts', file), '-ArgumentsBase64', Buffer.from(JSON.stringify(args), 'utf8').toString('base64')] });
     const node = (file, ...args) => ({ exe: nodeExecutable, args: [path.join(root, 'scripts', file), ...args] });
+    if (snapshot().config.runtime.sender === 'agent-wechat' && ['start', 'stop', 'restart', 'status', 'prepare'].includes(action)) {
+      const cliRoot=process.env.WECHATAGENT_AGENT_WECHAT_CLI_ROOT??path.join(root,'node_modules/@agent-wechat/cli');
+      return node('platform-service.mjs', action, '--config', path.join(root,'config/wechatagent.json'), '--state-dir', path.join(root,'state'), '--cli-root', cliRoot, '--bridge-script', path.join(root,'components/qq-bridge/src/social-bridge.js'), '--bridge-config', path.join(root,'state/bridge-config.json'));
+    }
     if (['start', 'stop', 'restart', 'prepare'].includes(action)) return ps('manage.ps1', action);
     if (action === 'setup') return ps(fs.existsSync(path.join(root, 'config', 'distribution.json')) ? 'check-runtime.ps1' : 'setup.ps1');
-    if (action === 'dsh-open') return ps('launch-dsh.ps1');
+    if (action === 'dsh-open') return process.platform === 'win32'
+      ? ps('launch-dsh.ps1')
+      : node('launch-dsh.mjs');
     if (action === 'input-setup') return { ...ps('setup-input.ps1'), timeoutMs: 180000 };
     if (action === 'wechat-open') return ps('launch-hook-wechat.ps1', ...(snapshot().config.runtime.sender === 'wechat-hook' && fs.existsSync(path.join(root,'state/hook/native/build.previous.json')) ? ['-UpdateHook'] : []));
     if (action === 'hook-build') return ps('build-hook.ps1');
@@ -459,8 +532,18 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       if (code === 0 && ['start', 'restart'].includes(body.action)) {
         if(initialConfigRevision!==snapshot().revision)throw fault('设置在启动期间发生变化，请重新应用。',409);
         if(optionalJson(preferenceFile).dshRestartRequired){
-          const health=await remote('http://127.0.0.1:'+snapshot().config.ports.dshPlugin+'/health',fs.readFileSync(path.join(root,'state/social-dsh-token.txt'),'utf8').trim());
-          if(!dshConfigurationMatches(root,snapshot().config,health))throw fault('DSH 仍未加载当前模型或插件配置。请准备配置，从托盘完整退出并重开 DSH，然后重试。',409);
+          let health=null;
+          try {
+            const tokenFile=path.join(root,'state/social-dsh-token.txt');
+            const token=fs.existsSync(tokenFile)?fs.readFileSync(tokenFile,'utf8').trim():'';
+            health=await remote('http://127.0.0.1:'+snapshot().config.ports.dshPlugin+'/health',token);
+          } catch {}
+          if(!dshConfigurationMatches(root,snapshot().config,health)){
+            job.warning='Agent WeChat 服务已启动；DSH 尚未加载当前模型或插件配置。完整重启 DSH 后，WeChatAgent 才能提供完整模型集成。';
+            job.dshRestartRequired=true;
+            output('\n提醒：Agent WeChat 服务已启动，但 DSH 尚未加载当前模型或插件配置。请完整重启 DSH 后再核对整体连接状态。\n');
+            return;
+          }
         }
         atomic(preferenceFile, { ...optionalJson(preferenceFile), pendingApply: false, dshRestartRequired:false });
       }
@@ -546,7 +629,39 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       if(req.method==='GET'&&route==='/api/memory/members')return reply(200,memoryView.members(url.searchParams));
       if(req.method==='GET'&&route==='/api/memory/summaries')return reply(200,await memoryView.summaries(url.searchParams));
       if (req.method === 'GET' && route === '/api/config') return reply(200, { ...snapshot(), ...optionalJson(preferenceFile) });
-      if(req.method==='GET'&&route==='/api/sticker-pool')return reply(200,await reader('/api/v1/stickers/pool-status'));
+      if (req.method === 'GET' && route === '/api/agent-wechat/token') return reply(200, { configured: agentWechatConsole.tokenConfigured() });
+      if (req.method === 'GET' && route === '/api/openclaw/token') return reply(200, { configured: openClawConsole.configured() });
+      if (req.method === 'GET' && route === '/api/openclaw/status') return reply(200, await openClawConsole.status());
+      if (req.method === 'GET' && route === '/api/agent-wechat/status') {
+        if (!agentWechatConsole.tokenConfigured()) return reply(200, { configured: false, accountId: snapshot().config.agentWechat?.accountId ?? '' });
+        return reply(200, { configured: true, ...(await agentWechatConsole.status()) });
+      }
+      if (req.method === 'GET' && route === '/api/agent-wechat/accounts') {
+        if (!agentWechatConsole.tokenConfigured()) throw fault('请先保存 Agent WeChat API token。', 503);
+        return reply(200, { accounts: await agentWechatConsole.accounts() });
+      }
+      if (req.method === 'GET' && route === '/api/agent-wechat/login/operation') {
+        const config = snapshot().config;
+        const accountId = url.searchParams.get('accountId') ?? config.agentWechat?.accountId ?? '';
+        const operationId = url.searchParams.get('operationId') ?? '';
+        if (accountId !== config.agentWechat?.accountId) throw fault('Agent WeChat 账号已变化，请重新开始登录。', 409);
+        return reply(200, await agentWechatConsole.loginOperation(accountId, operationId));
+      }
+      if (req.method === 'GET' && route === '/api/agent-wechat/login/qr') {
+        const config = snapshot().config;
+        const accountId = url.searchParams.get('accountId') ?? config.agentWechat?.accountId ?? '';
+        const operationId = url.searchParams.get('operationId') ?? '';
+        if (accountId !== config.agentWechat?.accountId) throw fault('Agent WeChat 账号已变化，请重新开始登录。', 409);
+        const image = await agentWechatConsole.loginQr(accountId, operationId);
+        return reply(200, { imageBase64: image.toString('base64') });
+      }
+      if(req.method==='GET'&&route==='/api/sticker-pool'){
+        if(snapshot().config.runtime.sender==='agent-wechat'){
+          const pool=await agentWechatStickerManager('',undefined);
+          return reply(200,{count:pool.count,waiting:0,legacyWaiting:0,review:'native',lastReview:null,limit:pool.limit,scope:pool.scope,revision:pool.revision});
+        }
+        return reply(200,await reader('/api/v1/stickers/pool-status'));
+      }
       if(req.method==='GET'&&route==='/api/sticker-manager')return reply(200,await stickerManager(''));
       if(req.method==='GET'&&route==='/api/sticker-manager/image'){
         const id=url.searchParams.get('id'),scope=url.searchParams.get('scope');
@@ -602,6 +717,23 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       if (req.method === 'GET' && route === '/api/contacts') {
         const kind = url.searchParams.get('kind') === 'groups' ? 'groups' : 'private';
         const keyword = (url.searchParams.get('keyword') ?? '').slice(0, 100).trim();
+        if (snapshot().config.runtime.sender === 'agent-wechat') {
+          if (!agentWechatConsole.tokenConfigured()) return reply(200, { contacts: [] });
+          const agentConfig = snapshot().config.agentWechat ?? {};
+          const adapter = new AgentWechatHttpAdapter({
+            baseUrl: agentConfig.baseUrl,
+            accountId: agentConfig.accountId,
+            token: fs.readFileSync(agentWechatConsole.tokenFile, 'utf8').trim(),
+            stateFile: path.join(root, 'state', 'agent-wechat', 'thread-map.json'),
+            fetchImpl,
+          });
+          const contacts = (await adapter.listThreads())
+            .filter(item => item.kind === (kind === 'groups' ? 'group' : 'private'))
+            .filter(item => !keyword || item.name.toLocaleLowerCase().includes(keyword.toLocaleLowerCase()))
+            .map(item => ({ name: item.name, id: String(item.id), ambiguous: false,
+              ...(kind === 'groups' && item.threadId ? { groupRef: item.threadId } : {}) }));
+          return reply(200, { contacts });
+        }
         // Sessions contain selected chats only; discovery must use the contact catalog.
         const data = await reader(`/api/v1/contacts?kind=${kind}&keyword=${encodeURIComponent(keyword)}&limit=100&refresh=1`);
         const io = optionalJson(path.join(root, 'state', 'wechat-io-config.json'));
@@ -614,6 +746,24 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
         return reply(200, { contacts: contacts.map(c => ({ ...c, ambiguous: c.ambiguous || counts.get(c.id) > 1 })) });
       }
       if (req.method === 'GET' && route === '/api/chats') {
+        if (snapshot().config.runtime.sender === 'agent-wechat') {
+          if (!agentWechatConsole.tokenConfigured()) return reply(200, { chats: [] });
+          const agentConfig = snapshot().config.agentWechat ?? {};
+          const adapter = new AgentWechatHttpAdapter({
+            baseUrl: agentConfig.baseUrl,
+            accountId: agentConfig.accountId,
+            token: fs.readFileSync(agentWechatConsole.tokenFile, 'utf8').trim(),
+            stateFile: path.join(root, 'state', 'agent-wechat', 'thread-map.json'),
+            fetchImpl,
+          });
+          const threads = await adapter.listThreads();
+          return reply(200, { chats: threads.map(thread => ({
+            key: 'wechat:' + thread.kind + ':' + thread.id,
+            name: thread.name,
+            threadId: thread.threadId,
+            details: thread.details,
+          })) });
+        }
         const { buffer } = buffered();
         return reply(200, { chats: Object.entries(buffer.chats ?? {}).map(([key, rows]) => ({ key, name: rows.at(-1)?.conversation_name ?? key, lastAt: rows.at(-1)?.timestamp ?? 0 })) });
       }
@@ -649,6 +799,36 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
       const bodyLimit=settingsAction?settingsActionBytes(settingsAction[1],settingsAction[2])
         :['/api/sticker-manager/import','/api/plugins/inspect'].includes(route)?11300000:128*1024;
       const body = await readBody(req,bodyLimit);
+      if (route === '/api/agent-wechat/token') {
+        if (snapshot().config.runtime.sender !== 'agent-wechat') throw fault('请先选择 Agent WeChat 传输方式。', 409);
+        assertIdle();
+        agentWechatConsole.saveToken(body.token);
+        markPending(true);
+        return reply(200, { configured: agentWechatConsole.tokenConfigured() });
+      }
+      if (route === '/api/openclaw/token') {
+        if (snapshot().config.agent?.provider !== 'openclaw') throw fault('请先选择 OpenClaw agent provider。', 409);
+        assertIdle();
+        openClawConsole.saveToken(body.token);
+        markPending(true);
+        return reply(200, { configured: openClawConsole.configured() });
+      }
+      if (route === '/api/agent-wechat/login') {
+        const current = snapshot();
+        if (current.config.runtime.sender !== 'agent-wechat') throw fault('请先选择 Agent WeChat 传输方式。', 409);
+        assertIdle();
+        const login = await agentWechatConsole.beginQrLogin();
+        if (current.config.agentWechat?.accountId !== login.accountId) {
+          const updated = structuredClone(current.config);
+          updated.agentWechat ??= {};
+          updated.agentWechat.accountId = login.accountId;
+          const valid = validateConsoleConfig(updated, root);
+          backup(configFile);
+          atomic(configFile, valid);
+          markPending(true);
+        }
+        return reply(202, login);
+      }
       if(route==='/api/updates/check')return reply(200,await updates.check({force:true}));
       if (route === '/api/jobs') return reply(202, startJob(body));
       assertIdle();
@@ -780,7 +960,14 @@ export function createConsole({ root = projectRoot, port = 3210, runner, readerS
         const config = validateConsoleConfig(candidate, root);
         if (Object.values(config.ports).includes(boundPort) || Number(new URL(config.hook.baseUrl).port || 80) === boundPort) throw fault('服务端口不能与当前控制台端口重复。');
         backup(configFile); atomic(configFile, config);
-        if(JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config)))markPending(JSON.stringify(previous.config.dsh) !== JSON.stringify(config.dsh) || previous.config.ports.dshPlugin !== config.ports.dshPlugin);
+        const agentTransportChanged=previous.config.runtime.sender==='agent-wechat'&&config.runtime.sender==='agent-wechat'&&JSON.stringify(previous.config.agentWechat)!==JSON.stringify(config.agentWechat);
+        const dshConfigChanged=JSON.stringify(previous.config.dsh)!==JSON.stringify(config.dsh)||previous.config.ports.dshPlugin!==config.ports.dshPlugin;
+        // agent.provider and its OpenClaw endpoint are read by the bridge per
+        // message, so switching the text agent is live. Only transport changes
+        // (or actual restart-bound settings) leave a pending state.
+        const restartBoundChanged=JSON.stringify(withoutLiveSettings(previous.config))!==JSON.stringify(withoutLiveSettings(config))||agentTransportChanged;
+        if(restartBoundChanged) markPending(dshConfigChanged);
+        else atomic(preferenceFile, { ...optionalJson(preferenceFile), pendingApply: false, ...(dshConfigChanged ? {} : { dshRestartRequired: false }) });
         return reply(200, { ...snapshot(), ...optionalJson(preferenceFile) });
       }
       if(route==='/api/assistant-feedback')return reply(200,saveFeedback(root,body));
