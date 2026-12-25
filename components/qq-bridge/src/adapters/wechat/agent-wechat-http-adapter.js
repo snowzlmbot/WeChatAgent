@@ -54,6 +54,15 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// A media job reports success as terminal `available` with the server having
+// accepted the send; plain text sends report `accepted` directly.
+function mediaJobAccepted(status) {
+  if (!isRecord(status) || typeof status.state !== 'string') return false;
+  if (status.state === 'accepted') return true;
+  if (status.state !== 'available') return false;
+  return isRecord(status.result) && status.result.serverAcceptance === 'accepted';
+}
+
 function normalizeStickerText(value, name, maximum = 120, required = false) {
   if (typeof value !== 'string') {
     if (!required && (value === undefined || value === null)) return '';
@@ -1230,7 +1239,7 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
       try {
         const existing = await this.#requestJson(accountPath + '/sends/by-idempotency-key?key=' + encodeURIComponent(key));
         if (isRecord(existing) && typeof existing.state === 'string') {
-          if (existing.state === 'accepted') return { accepted: true, confirmed: true, delivered: 'confirmed', deliveryId: key, response: existing };
+          if (mediaJobAccepted(existing)) return { accepted: true, confirmed: true, delivered: 'confirmed', deliveryId: key, response: existing };
           if (['failed', 'cancelled'].includes(existing.state)) return { accepted: false, confirmed: true, delivered: existing.state, deliveryId: key, response: existing };
         }
       } catch { /* A missing key is an unknown receipt, never a new submission. */ }
@@ -1268,7 +1277,7 @@ export class AgentWechatHttpAdapter extends BaseAdapter {
       accountPath + '/media-jobs/' + encodeURIComponent(intent.id),
       { fallbackPath: accountPath + '/sends/' + encodeURIComponent(intent.id) },
     );
-    if (status.state === 'accepted') {
+    if (mediaJobAccepted(status)) {
       this.stats.sends++;
       return { accepted: true, confirmed: true, delivered: 'confirmed', deliveryId: key, sendId: intent.id, response: status };
     }

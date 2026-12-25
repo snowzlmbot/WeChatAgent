@@ -603,6 +603,34 @@ test('Agent WeChat sends a native Saved sticker and polls the media job without 
   assert.equal(receipt.delivered, 'unconfirmed');
 });
 
+test('Agent WeChat confirms a completed sticker media job whose result reports server acceptance', async t => {
+  const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
+  const acceptedJob = { id: 'job-2', state: 'available', phase: 'completed', kind: 'sticker_send', serverMessageId: '4407776339854783053', result: { serverAcceptance: 'accepted', serverMessageId: '4407776339854783053' } };
+  const f = await fixture(t, async (request, response) => {
+    if (request.url === '/v1/accounts/account-1/threads?limit=200') return json(response, 200, {
+      items: [{ id: 'direct-1', accountId: 'account-1', kind: 'direct', displayName: 'Alice' }], nextCursor: null,
+    });
+    if (request.url === '/v1/accounts/account-1/custom-stickers') return json(response, 200, {
+      items: [{ id: 'saved-1', caption: '微笑', original: null }], revision: 'etag-1', freshness: 'profile',
+    });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sticker-downloads') return json(response, 202, { id: 'download-1', state: 'available' });
+    if (request.method === 'POST' && request.url === '/v1/accounts/account-1/sends') return json(response, 202, { id: 'job-2', state: 'queued', kind: 'sticker_send' });
+    if (request.url === '/v1/accounts/account-1/media-jobs/job-2') return json(response, 200, acceptedJob);
+    if (request.url.startsWith('/v1/accounts/account-1/sends/by-idempotency-key')) return json(response, 200, acceptedJob);
+    return json(response, 404, {});
+  });
+  const adapter = f.adapter({ metadataFile });
+  const threads = await adapter.listThreads();
+  const pool = await adapter.listStickers({ metadataFile });
+  const result = await adapter.sendSticker({ kind: 'private', target: String(threads[0].id), id: pool.items[0].id, deliveryId: 'sticker-delivery-2' });
+  assert.equal(result.accepted, true);
+  assert.equal(result.delivered, 'confirmed');
+  assert.equal(result.response.result.serverAcceptance, 'accepted');
+  const receipt = await adapter.sendSticker({ kind: 'private', target: String(threads[0].id), id: pool.items[0].id, deliveryId: 'sticker-delivery-2', receiptOnly: true });
+  assert.equal(receipt.accepted, true);
+  assert.equal(receipt.delivered, 'confirmed');
+});
+
 test('Agent WeChat imports, edits and deletes a Saved sticker through the official media APIs', async t => {
   const metadataFile = path.join(path.dirname(temporaryStateFile(t)), 'sticker-metadata.json');
   let saved = false;
